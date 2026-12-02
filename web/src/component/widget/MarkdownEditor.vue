@@ -87,6 +87,7 @@ textarea, .rendered {
 
 textarea {
   font: 13px/1.6 var(--mono);
+  tab-size: 4;
   resize: none;
 }
 

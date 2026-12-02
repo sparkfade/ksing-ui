@@ -1,5 +1,5 @@
 <template>
-  <div class="markdown" @click="onClick" v-html="safeHtml"></div>
+  <div class="markdown" @click="onClick" v-html="rendered.html"></div>
 </template>
 
 <script setup lang="ts">
@@ -9,16 +9,16 @@ import { renderMarkdown } from '@/util/renderMarkdown'
 import { toast } from '@/util/toast'
 
 const props = defineProps<{ source: string }>()
-const safeHtml = computed(() => renderMarkdown(props.source))
+const rendered = computed(() => renderMarkdown(props.source))
 const resets = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>()
 
 async function onClick(event: MouseEvent) {
   const button = event.target instanceof Element ? event.target.closest('button.md-copy') : null
   if (!(button instanceof HTMLButtonElement)) return
-  const code = button.closest('.md-code')?.querySelector('pre > code')
-  if (!code) return
+  const code = rendered.value.codeBlocks[Number(button.dataset.mdBlock)]
+  if (code === undefined) return
   try {
-    await copyText(code.textContent ?? '')
+    await copyText(code)
   } catch {
     toast('复制失败，请手动选择代码复制', 'error')
     return
