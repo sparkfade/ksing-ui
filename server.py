@@ -2644,9 +2644,9 @@ def sub_page(name, links, sub_url):
     name = html.escape(name)
     rows = []
     if sub_url:
-        subs = [("sing-box", sub_url + "?type=singbox"),
-                ("mihomo / Clash", sub_url + "?type=clash"),
-                ("v2rayN", sub_url)]
+        subs = [("v2rayN/通用", sub_url),
+                ("sing-box", sub_url + "?type=singbox"),
+                ("mihomo / Clash", sub_url + "?type=clash")]
         box = []
         for i, (label, url) in enumerate(subs):
             box.append('<div class="label">%s 订阅地址</div>'

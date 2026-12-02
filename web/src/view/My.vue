@@ -92,10 +92,7 @@
           </div>
           <div class="row wrap qr-area">
             <QrCode :text="qrUrl" />
-            <p class="muted qr-tip">
-              扫码导入「{{ qrLabel }}」订阅。<br />
-              无法识别客户端类型时会按 UA 自动判断，直接填 v2rayN 那条通常也能用。
-            </p>
+            <p class="muted qr-tip">扫码导入「{{ qrLabel }}」订阅。</p>
             <div class="spacer"></div>
             <Button variant="danger" small :loading="resetting" @click="resetSub">重置订阅链接</Button>
           </div>
@@ -145,7 +142,8 @@ import { toast } from '@/util/toast'
 import { confirmDialog } from '@/util/confirm'
 import { auth, login } from '@/util/auth'
 import { fmtBytes, fmtTime } from '@/util/format'
-import type { MeInfo, SubUrls } from '@/types'
+import { subscriptionEntries } from '@/util/subscriptions'
+import type { MeInfo } from '@/types'
 
 const me = ref<MeInfo>()
 const email = ref('')
@@ -174,23 +172,7 @@ function linkName(link: string, i: number): string {
   }
 }
 
-const SUB_FORMATS: Array<{ key: keyof SubUrls; label: string }> = [
-  { key: 'singbox', label: 'sing-box' },
-  { key: 'clash', label: 'mihomo·Clash' },
-  { key: 'v2ray', label: 'v2rayN' },
-]
-
-function subEntriesOf(u: { sub_url: string; sub_urls?: SubUrls }): Array<{ key: string; label: string; url: string }> {
-  const out = SUB_FORMATS.filter((f) => u.sub_urls?.[f.key]).map((f) => ({
-    key: f.key,
-    label: f.label,
-    url: u.sub_urls![f.key]!,
-  }))
-  if (out.length) return out
-  return u.sub_url ? [{ key: 'default', label: '通用', url: u.sub_url }] : []
-}
-
-const subEntries = computed(() => (me.value ? subEntriesOf(me.value) : []))
+const subEntries = computed(() => subscriptionEntries(me.value))
 
 const qrUrl = computed(() => {
   const hit = subEntries.value.find((e) => e.key === qrKey.value)

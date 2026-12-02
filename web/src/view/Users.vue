@@ -115,7 +115,7 @@
               <figcaption>{{ e.label }} 订阅二维码</figcaption>
             </figure>
           </div>
-          <p class="muted hint">按客户端类型选择订阅地址；无法识别时会按 UA 自动判断，直接填 v2rayN 那条通常也能用。</p>
+          <p class="muted hint">按客户端类型选择订阅地址。</p>
         </template>
         <p v-else class="muted">暂无订阅地址</p>
         <div class="row" style="margin-top: 10px">
@@ -239,13 +239,8 @@ import { del as httpDel, get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
 import { fmtBytes, fmtTime } from '@/util/format'
 import { toast } from '@/util/toast'
-import type { NodeInfo, RoutesData, ServerItem, SubUrls, UserInfo } from '@/types'
-
-const SUB_FORMATS: Array<{ key: keyof SubUrls; label: string }> = [
-  { key: 'singbox', label: 'sing-box' },
-  { key: 'clash', label: 'mihomo·Clash' },
-  { key: 'v2ray', label: 'v2rayN' },
-]
+import { subscriptionEntries } from '@/util/subscriptions'
+import type { NodeInfo, RoutesData, ServerItem, UserInfo } from '@/types'
 
 const users = ref<UserInfo[]>([])
 const loading = ref(true)
@@ -291,17 +286,7 @@ const outboundOptions = computed(() => [
   ...nodeTags.value.map((t) => ({ label: `节点: ${t}`, value: t })),
 ])
 
-const subEntries = computed(() => {
-  const u = current.value
-  if (!u) return [] as Array<{ key: string; label: string; url: string }>
-  const out = SUB_FORMATS.filter((f) => u.sub_urls?.[f.key]).map((f) => ({
-    key: f.key,
-    label: f.label,
-    url: u.sub_urls![f.key]!,
-  }))
-  if (out.length) return out
-  return u.sub_url ? [{ key: 'default', label: '通用', url: u.sub_url }] : []
-})
+const subEntries = computed(() => subscriptionEntries(current.value))
 
 const currentLinks = computed(() => {
   const u = current.value
