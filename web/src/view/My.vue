@@ -65,10 +65,14 @@
             <span v-if="usagePct">已用 {{ usagePct.toFixed(1) }}%</span>
           </div>
         </div>
-        <div class="kv-grid">
-          <div class="kv"><span class="k">到期时间</span><span class="v mono">{{ me.expire_at ? fmtTime(me.expire_at) : '永久有效' }}</span></div>
-          <div class="kv"><span class="k">当前出口</span><span class="v"><Badge :color="exitColor">{{ me.exit }}</Badge></span></div>
-          <div class="kv"><span class="k">专属分流规则</span><span class="v mono">{{ me.my_rules }} 条</span></div>
+        <div class="expiry">
+          <div class="expiry-label muted">到期时间</div>
+          <div class="expiry-row">
+            <strong class="expiry-value">{{ me.expire_at ? fmtTime(me.expire_at) : '永久有效' }}</strong>
+            <Badge v-if="remainingSeconds !== null" :color="remainingSeconds <= 0 ? 'red' : 'dim'">
+              {{ remainingLabel }}
+            </Badge>
+          </div>
         </div>
       </section>
 
@@ -127,7 +131,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Empty from '@/component/ui/Empty.vue'
@@ -206,19 +210,22 @@ const usagePct = computed(() => {
   return Math.min(100, (used.value / lim) * 100)
 })
 
-const exitColor = computed(() => {
-  const e = me.value?.exit
-  return e === 'reject' ? 'red' : e === 'direct' ? 'dim' : 'purple'
+const now = ref(Math.floor(Date.now() / 1000))
+const remainingSeconds = computed(() => me.value?.expire_at ? me.value.expire_at - now.value : null)
+const remainingLabel = computed(() => {
+  const left = remainingSeconds.value
+  if (left === null) return ''
+  if (left <= 0) return '已到期'
+  if (left < 86400) return '剩余不足 1 天'
+  return `剩余 ${Math.ceil(left / 86400)} 天`
 })
 
 const inactiveReason = computed(() => {
   const m = me.value
   if (!m) return ''
   if (!m.enable) return '被禁用'
-  if (m.active === false) {
-    if (m.expire_at && m.expire_at * 1000 < Date.now()) return '已到期'
-    return '已超额'
-  }
+  if (remainingSeconds.value !== null && remainingSeconds.value <= 0) return '已到期'
+  if (m.active === false) return '已超额'
   return ''
 })
 
@@ -281,7 +288,12 @@ async function resetSub() {
   }
 }
 
-onMounted(load)
+let clock: ReturnType<typeof setInterval>
+onMounted(() => {
+  void load()
+  clock = setInterval(() => { now.value = Math.floor(Date.now() / 1000) }, 30_000)
+})
+onUnmounted(() => clearInterval(clock))
 
 function toggleAccountForm(form: 'email' | 'password') {
   accountForm.value = accountForm.value === form ? null : form
@@ -380,12 +392,20 @@ function toggleAccountForm(form: 'email' | 'password') {
   flex-wrap: wrap;
 }
 
-.kv-grid {
-  margin-top: 14px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 0 24px;
+.expiry {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--c-border);
 }
+.expiry-label { font-size: 13px; }
+.expiry-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 4px;
+}
+.expiry-value { font-size: clamp(18px, 2vw, 22px); font-variant-numeric: tabular-nums; }
 
 /* 订阅 */
 .sub-list {
