@@ -45,7 +45,6 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  document.title = 'KSING-UI'
   const token = localStorage.getItem('token') || ''
   const role = localStorage.getItem('role') || ''
 
@@ -54,6 +53,10 @@ router.beforeEach((to) => {
   if (role === 'admin' && to.path.startsWith('/my')) return '/'
   if (role === 'user' && !to.path.startsWith('/my')) return '/my'
   return true
+})
+
+router.afterEach((to) => {
+  document.title = to.path === '/login' ? '账号中心' : 'KSING-UI'
 })
 
 export default router

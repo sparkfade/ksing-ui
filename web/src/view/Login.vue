@@ -7,9 +7,9 @@
         <svg viewBox="0 0 24 24" width="34" height="34">
           <path fill="var(--c-primary)" d="M13.6 3.5 5.5 13.6h5.2l-1.3 6.9 8.1-10.1h-5.2l1.3-6.9z" />
         </svg>
-        <h1>ksing-ui</h1>
+        <h1>{{ setup ? '账号初始化' : '账号登录' }}</h1>
       </div>
-      <p class="sub muted">{{ setup ? '首次使用：初始化管理员账号' : 'sing-box 中控面板' }}</p>
+      <p class="sub muted">{{ setup ? '首次使用，请设置管理员账号和密码。' : '使用用户名或绑定的邮箱登录。' }}</p>
 
       <Spinner v-if="loading" :size="18" text="连接服务器…" />
 
