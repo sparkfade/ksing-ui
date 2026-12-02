@@ -95,15 +95,21 @@
 
         <h4 class="sec">订阅地址</h4>
         <template v-if="subEntries.length">
-          <div v-for="e in subEntries" :key="e.key" class="sub-line">
-            <span class="sub-label">{{ e.label }}</span>
-            <CodeBox :text="e.url" class="sub-box" />
-            <CopyButton :text="e.url" label="复制" />
-          </div>
-          <div class="sub-qr-grid">
-            <figure v-for="e in subEntries" :key="e.key" class="sub-qr">
-              <QrCode :text="e.url" :size="144" role="img" :aria-label="`${e.label} 订阅二维码`" />
-              <figcaption>{{ e.label }}</figcaption>
+          <div v-for="e in subEntries" :key="e.key" class="sub-entry">
+            <div class="sub-line">
+              <span class="sub-label">{{ e.label }}</span>
+              <CodeBox :text="e.url" class="sub-box" />
+              <CopyButton :text="e.url" label="复制" />
+              <Button small :aria-expanded="subQrKey === e.key"
+                :aria-controls="subQrKey === e.key ? `sub-qr-${e.key}` : undefined"
+                :aria-label="`${subQrKey === e.key ? '隐藏' : '显示'}二维码 · ${e.label}`"
+                @click="subQrKey = subQrKey === e.key ? '' : e.key">
+                {{ subQrKey === e.key ? '隐藏二维码' : '显示二维码' }}
+              </Button>
+            </div>
+            <figure v-if="subQrKey === e.key" :id="`sub-qr-${e.key}`" class="sub-qr">
+              <QrCode :text="e.url" role="img" :aria-label="`${e.label} 订阅二维码`" />
+              <figcaption>{{ e.label }} 订阅二维码</figcaption>
             </figure>
           </div>
           <p class="muted hint">按客户端类型选择订阅地址；无法识别时会按 UA 自动判断，直接填 v2rayN 那条通常也能用。</p>
@@ -119,8 +125,7 @@
           <div v-for="(link, i) in currentLinks" :key="i" class="link-item">
             <p class="link-name">{{ linkName(link, i) }}</p>
             <CodeBox :text="link" />
-            <div class="qr-row">
-              <QrCode v-if="i === 0" :text="link" />
+            <div class="node-copy">
               <CopyButton :text="link" :label="`复制链接 ${i + 1}`" />
             </div>
           </div>
@@ -256,6 +261,7 @@ const addForm = reactive({
 })
 
 const linkVisible = ref(false)
+const subQrKey = ref('')
 const editVisible = ref(false)
 const current = ref<UserInfo>()
 const serverSel = ref<string[]>([])
@@ -450,6 +456,7 @@ async function addUser() {
 
 function openLink(u: UserInfo) {
   current.value = u
+  subQrKey.value = ''
   serverSel.value = [...(u.assigned_servers || u.servers || [])]
   linkVisible.value = true
 }
@@ -689,12 +696,8 @@ onMounted(load)
   margin-top: 22px;
 }
 
-.qr-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 14px;
-  margin-top: 12px;
-  flex-wrap: wrap;
+.node-copy {
+  margin-top: 8px;
 }
 
 .link-item + .link-item {
@@ -715,7 +718,7 @@ onMounted(load)
   gap: 10px;
 }
 
-.sub-line + .sub-line {
+.sub-entry + .sub-entry {
   margin-top: 8px;
 }
 
@@ -731,15 +734,8 @@ onMounted(load)
   min-width: 0;
 }
 
-.sub-qr-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
-  margin-top: 14px;
-}
-
 .sub-qr {
-  margin: 0;
+  margin: 12px 0 4px;
   text-align: center;
   color: var(--c-text-dim);
   font-size: 12.5px;
