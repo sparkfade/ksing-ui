@@ -218,6 +218,20 @@ export interface MeInfo extends UserInfo {
   sni: string
 }
 
+export interface Announcement {
+  version: string
+  content: string
+}
+
+export interface DocSummary {
+  id: string
+  title: string
+}
+
+export interface PanelDoc extends DocSummary {
+  markdown: string
+}
+
 export const SS_METHODS = [
   '2022-blake3-aes-128-gcm',
   '2022-blake3-aes-256-gcm',

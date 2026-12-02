@@ -28,13 +28,17 @@ const router = createRouter({
         { path: 'users', component: Users },
         { path: 'routes', component: Routes },
         { path: 'rulesets', component: Rulesets },
+        { path: 'content', component: () => import('@/view/Content.vue') },
         { path: 'settings', component: Settings },
       ],
     },
     {
       path: '/my',
       component: UserLayout,
-      children: [{ path: '', component: My }],
+      children: [
+        { path: '', component: My },
+        { path: 'docs', component: () => import('@/view/UserDocs.vue') },
+      ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

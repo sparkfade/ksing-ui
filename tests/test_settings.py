@@ -265,6 +265,86 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/settings", token=self.admin)[0], 401)
         self.assertEqual(self.request("GET", "/api/settings", token=json.loads(body)["token"])[0], 200)
 
+    def test_announcement_dismissal_is_per_user_and_version(self):
+        admin_path = "/api/content/announcement"
+        user_path = "/api/me/announcement"
+        dismiss = user_path + "/dismiss"
+
+        def publish(text):
+            status, headers, body = self.request("PUT", admin_path, token=self.admin, body={"content": text})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            return json.loads(body)["announcement"]
+
+        def read(token):
+            status, _, body = self.request("GET", user_path, token=token)
+            self.assertEqual(status, 200)
+            return json.loads(body)["announcement"]
+
+        other = self.user_record()
+        users = sbtool.load_users(self.base)
+        users["bob"] = other
+        sbtool.save_users(self.base, users)
+        bob = server.make_token("user", "bob", server.user_ver(other))
+        self.assertIsNone(read(self.user))
+        first = publish("第一条广播\n仍是纯文本")
+        self.assertEqual(read(self.user), first)
+        self.assertEqual(publish(first["content"]), first)
+        self.assertEqual(self.request("POST", dismiss, token=self.user, body={"version": first["version"]})[0], 200)
+        self.assertIsNone(read(self.user))
+        self.assertEqual(read(bob), first)
+        status, _, body = self.request("POST", "/api/login", body={
+            "username": "alice", "password": "test-user-password",
+        })
+        self.assertEqual(status, 200)
+        self.assertIsNone(read(json.loads(body)["token"]))
+
+        second = publish("广播已更新")
+        self.assertNotEqual(second["version"], first["version"])
+        self.assertEqual(read(self.user), second)
+        self.assertEqual(self.request("POST", dismiss, token=self.user, body={"version": first["version"]})[0], 409)
+        self.assertEqual(read(self.user), second)
+        self.assertIsNone(publish("   "))
+        self.assertIsNone(read(self.user))
+        self.assertNotEqual(publish(first["content"])["version"], first["version"])
+
+    def test_content_api_checks_roles_and_validates_input(self):
+        announcement = "/api/content/announcement"
+        docs = "/api/content/docs"
+        for method, path, body in (
+            ("GET", announcement, None), ("PUT", announcement, {"content": "test"}),
+            ("GET", docs, None), ("POST", docs, {"title": "title", "markdown": "content"}),
+        ):
+            self.assertEqual(self.request(method, path, body=body)[0], 401)
+            self.assertEqual(self.request(method, path, token=self.user, body=body)[0], 403)
+        for path in ("/api/me/announcement", "/api/me/docs"):
+            self.assertEqual(self.request("GET", path)[0], 401)
+        self.assertEqual(self.request("PUT", announcement, token=self.admin, body={"content": {"not": "text"}})[0], 400)
+        self.assertEqual(self.request("PUT", announcement, token=self.admin, body={"content": "字" * 6000})[0], 413)
+        self.assertEqual(self.request("POST", docs, token=self.admin, body={"title": "A\nB", "markdown": "content"})[0], 400)
+        self.assertEqual(self.request("POST", docs, token=self.admin, body={"title": "A", "markdown": " "})[0], 400)
+        self.assertEqual(self.request("POST", docs, token=self.admin, body={"title": "A", "markdown": "x" * 65537})[0], 413)
+
+    def test_admin_can_publish_edit_and_delete_markdown_docs(self):
+        docs = "/api/content/docs"
+        user_docs = "/api/me/docs"
+        body = {"title": "客户端指南", "markdown": "## 上手\n\n- 一步\n- 两步\n"}
+        status, _, result = self.request("POST", docs, token=self.admin, body=body)
+        self.assertEqual(status, 201)
+        doc_id = json.loads(result)["id"]
+        admin_doc = f"{docs}/{doc_id}"
+        user_doc = f"{user_docs}/{doc_id}"
+        self.assertEqual(json.loads(self.request("GET", user_docs, token=self.user)[2]),
+                         {"documents": [{"id": doc_id, "title": body["title"]}]})
+        self.assertEqual(json.loads(self.request("GET", user_doc, token=self.user)[2]), {"id": doc_id, **body})
+        body["markdown"] += "\n**更新**"
+        self.assertEqual(self.request("PUT", admin_doc, token=self.user, body=body)[0], 403)
+        self.assertEqual(self.request("DELETE", admin_doc, token=self.user)[0], 403)
+        self.assertEqual(self.request("PUT", admin_doc, token=self.admin, body=body)[0], 200)
+        self.assertEqual(json.loads(self.request("GET", user_doc, token=self.user)[2]), {"id": doc_id, **body})
+        self.assertEqual(self.request("DELETE", admin_doc, token=self.admin)[0], 200)
+        self.assertEqual(self.request("GET", user_doc, token=self.user)[0], 404)
+
     def test_config_pull_checks_for_revocation_before_reply(self):
         def revoke(_sid):
             nodes = sbtool.load_servers(self.base)

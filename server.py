@@ -2380,6 +2380,140 @@ def h_me_refresh_token(ctx):
     return 200, {"ok": True, "token": u["token"], "sub_url": v["sub_url"]}
 
 
+# ---- panel content
+
+ANNOUNCEMENT_MAX_BYTES = 16 * 1024
+DOCUMENT_MAX_BYTES = 64 * 1024
+DOCUMENT_MAX_COUNT = 50
+
+
+def announcement_path():
+    return os.path.join(BASE, "announcement.json")
+
+
+def load_announcement():
+    return sbtool.load_json_strict(announcement_path(), None)
+
+
+def documents_path():
+    return os.path.join(BASE, "documents.json")
+
+
+def load_documents():
+    return sbtool.load_json_strict(documents_path(), {})
+
+
+def content_text(body, key, label, max_bytes):
+    value = body.get(key)
+    if not isinstance(value, str) or "\0" in value:
+        raise ApiError("%s 必须为文本" % label)
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as e:
+        raise ApiError("%s 包含无效字符" % label) from e
+    if size > max_bytes:
+        raise ApiError("%s 超出大小限制" % label, 413)
+    return value
+
+
+def h_announcement_get(ctx):
+    return 200, {"announcement": load_announcement()}
+
+
+def h_announcement_put(ctx):
+    text = content_text(ctx.body, "content", "广播内容", ANNOUNCEMENT_MAX_BYTES).strip()
+    with PROC_LOCK:
+        announcement = load_announcement()
+        if text != (announcement["content"] if announcement else ""):
+            announcement = {"version": secrets.token_hex(16), "content": text} if text else None
+            sbtool.save_json(announcement_path(), announcement)
+    return 200, {"announcement": announcement}
+
+
+def h_me_announcement(ctx):
+    announcement = load_announcement()
+    if announcement:
+        u = sbtool.load_users(BASE).get(ctx.user["name"], {})
+        if u.get("dismissed_announcement") == announcement["version"]:
+            announcement = None
+    return 200, {"announcement": announcement}
+
+
+def h_me_announcement_dismiss(ctx):
+    version = ctx.body.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{32}", version):
+        raise ApiError("广播版本非法")
+    with PROC_LOCK:
+        check_session(ctx.user, "user")
+        announcement = load_announcement()
+        if not announcement or announcement["version"] != version:
+            raise ApiError("广播已更新，请查看最新内容", 409)
+        users = sbtool.load_users(BASE)
+        u = users[ctx.user["name"]]
+        if u.get("dismissed_announcement") != version:
+            u["dismissed_announcement"] = version
+            sbtool.save_users(BASE, users)
+    return 200, {"ok": True}
+
+
+def h_docs_list(ctx):
+    docs = load_documents()
+    return 200, {"documents": [{"id": doc_id, "title": doc["title"]} for doc_id, doc in docs.items()]}
+
+
+def h_docs_get(ctx):
+    doc_id = ctx.match.group(1)
+    doc = load_documents().get(doc_id)
+    if doc is None:
+        raise ApiError("文档不存在", 404)
+    return 200, {"id": doc_id, **doc}
+
+
+def doc_payload(body):
+    title = content_text(body, "title", "标题", 400).strip()
+    if not title or len(title) > 100 or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", title):
+        raise ApiError("标题需为 1–100 字的单行文本")
+    markdown = content_text(body, "markdown", "文档内容", DOCUMENT_MAX_BYTES)
+    if not markdown.strip():
+        raise ApiError("文档内容不能为空")
+    return {"title": title, "markdown": markdown}
+
+
+def h_docs_create(ctx):
+    doc = doc_payload(ctx.body)
+    with PROC_LOCK:
+        docs = load_documents()
+        if len(docs) >= DOCUMENT_MAX_COUNT:
+            raise ApiError("最多可创建 %d 篇文档" % DOCUMENT_MAX_COUNT)
+        doc_id = secrets.token_hex(16)
+        docs[doc_id] = doc
+        sbtool.save_json(documents_path(), docs)
+    return 201, {"id": doc_id, **doc}
+
+
+def h_docs_update(ctx):
+    doc_id = ctx.match.group(1)
+    doc = doc_payload(ctx.body)
+    with PROC_LOCK:
+        docs = load_documents()
+        if doc_id not in docs:
+            raise ApiError("文档不存在", 404)
+        docs[doc_id] = doc
+        sbtool.save_json(documents_path(), docs)
+    return 200, {"id": doc_id, **doc}
+
+
+def h_docs_delete(ctx):
+    doc_id = ctx.match.group(1)
+    with PROC_LOCK:
+        docs = load_documents()
+        if doc_id not in docs:
+            raise ApiError("文档不存在", 404)
+        del docs[doc_id]
+        sbtool.save_json(documents_path(), docs)
+    return 200, {"ok": True}
+
+
 # ------------------------------------------------------------------ routing
 
 ROUTES = [
@@ -2429,9 +2563,20 @@ ROUTES = [
     ("PUT", r"/api/settings/templates/(singbox|mihomo)", h_sub_template_put, "admin"),
     ("POST", r"/api/settings/admin", h_settings_admin, "admin"),
     ("POST", r"/api/settings/cf_test", h_settings_cf_test, "admin"),
+    ("GET", r"/api/content/announcement", h_announcement_get, "admin"),
+    ("PUT", r"/api/content/announcement", h_announcement_put, "admin"),
+    ("GET", r"/api/content/docs", h_docs_list, "admin"),
+    ("POST", r"/api/content/docs", h_docs_create, "admin"),
+    ("GET", r"/api/content/docs/([0-9a-f]{32})", h_docs_get, "admin"),
+    ("PUT", r"/api/content/docs/([0-9a-f]{32})", h_docs_update, "admin"),
+    ("DELETE", r"/api/content/docs/([0-9a-f]{32})", h_docs_delete, "admin"),
     ("GET", r"/api/me", h_me, "user"),
     ("POST", r"/api/me/password", h_me_password, "user"),
     ("POST", r"/api/me/refresh_token", h_me_refresh_token, "user"),
+    ("GET", r"/api/me/announcement", h_me_announcement, "user"),
+    ("POST", r"/api/me/announcement/dismiss", h_me_announcement_dismiss, "user"),
+    ("GET", r"/api/me/docs", h_docs_list, "user"),
+    ("GET", r"/api/me/docs/([0-9a-f]{32})", h_docs_get, "user"),
 ]
 
 SUB_HTML = """<!DOCTYPE html>

@@ -12,7 +12,7 @@
         >
           <div class="head">
             <h3>{{ title }}</h3>
-            <button class="x" aria-label="关闭" @click="close">×</button>
+            <button v-if="dismissible" class="x" aria-label="关闭" @click="close">×</button>
           </div>
           <div class="body">
             <slot />
@@ -30,14 +30,17 @@
 import { nextTick, onUnmounted, ref, watch } from 'vue'
 import { confirmState } from '@/util/confirm'
 
-withDefaults(defineProps<{ title?: string }>(), { title: '' })
+const props = withDefaults(defineProps<{ title?: string; dismissible?: boolean }>(), {
+  title: '',
+  dismissible: true,
+})
 const visible = defineModel<boolean>('visible', { required: true })
 
 const box = ref<HTMLElement>()
 let prevFocus: HTMLElement | null = null
 
 function close() {
-  visible.value = false
+  if (props.dismissible) visible.value = false
 }
 
 function onKey(e: KeyboardEvent) {

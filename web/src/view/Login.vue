@@ -43,6 +43,7 @@ import Spinner from '@/component/ui/Spinner.vue'
 import ThemeToggle from '@/component/widget/ThemeToggle.vue'
 import { get, post } from '@/util/request'
 import { login } from '@/util/auth'
+import { setClosedAnnouncementVersion } from '@/util/announcement'
 
 interface Meta {
   name: string
@@ -89,6 +90,7 @@ async function submit() {
       username: username.value,
       password: password.value,
     })
+    if (res.role === 'user') setClosedAnnouncementVersion(res.name)
     login(res.token, res.role, res.name)
     router.replace(res.role === 'admin' ? '/' : '/my')
   } catch (e) {

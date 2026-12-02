@@ -92,7 +92,13 @@ const navs = [
       { to: '/rulesets', label: '规则集', icon: '☰' },
     ],
   },
-  { group: '系统', items: [{ to: '/settings', label: '设置', icon: '⚙' }] },
+  {
+    group: '系统',
+    items: [
+      { to: '/content', label: '广播与文档', icon: '▤' },
+      { to: '/settings', label: '设置', icon: '⚙' },
+    ],
+  },
 ]
 
 watch(
