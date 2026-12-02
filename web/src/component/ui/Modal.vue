@@ -5,6 +5,7 @@
         <div
           ref="box"
           class="modal"
+          :class="{ wide }"
           role="dialog"
           aria-modal="true"
           :aria-label="title || '对话框'"
@@ -30,7 +31,7 @@
 import { nextTick, onUnmounted, ref, watch } from 'vue'
 import { confirmState } from '@/util/confirm'
 
-const props = withDefaults(defineProps<{ title?: string; dismissible?: boolean }>(), {
+const props = withDefaults(defineProps<{ title?: string; dismissible?: boolean; wide?: boolean }>(), {
   title: '',
   dismissible: true,
 })
@@ -90,6 +91,11 @@ onUnmounted(() => document.removeEventListener('keydown', onKey))
   flex-direction: column;
   box-shadow: var(--shadow-pop);
   outline: none;
+}
+
+.modal.wide {
+  width: 1120px;
+  max-height: min(92dvh, calc(100dvh - 40px));
 }
 
 .head {

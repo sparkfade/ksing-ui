@@ -38,29 +38,21 @@
       </div>
     </div>
 
-    <Drawer v-model:visible="editorVisible" :title="draft.id ? '编辑文档' : '新建文档'" width="640px">
+    <Modal v-model:visible="editorVisible" wide :dismissible="!savingDoc" :title="draft.id ? '编辑文档' : '新建文档'">
       <Spinner v-if="loadingDoc" />
       <p v-else-if="editorError" class="muted">{{ editorError }}</p>
       <template v-else>
         <Input v-model="draft.title" :disabled="savingDoc" label="标题" />
-        <div class="row content-actions preview-actions">
-          <Button small :variant="preview ? 'default' : 'primary'" @click="preview = false">Markdown</Button>
-          <Button small :variant="preview ? 'primary' : 'default'" @click="preview = true">预览</Button>
-        </div>
-        <div v-if="preview" class="card preview">
-          <MarkdownContent v-if="draft.markdown.trim()" :source="draft.markdown" />
-          <Empty v-else text="暂无预览内容" />
-        </div>
-        <Input v-else v-model="draft.markdown" textarea :rows="16" :disabled="savingDoc" label="Markdown 正文"
-          placeholder="## 使用说明" hint="保存后立即对已登录用户可见" />
+        <MarkdownEditor v-model="draft.markdown" :disabled="savingDoc" />
+        <p class="muted publish-note">保存后立即对已登录用户可见。</p>
       </template>
 
       <template #footer>
-        <Button :disabled="savingDoc" @click="editorVisible = false">关闭</Button>
+        <Button :disabled="savingDoc" @click="editorVisible = false">取消</Button>
         <Button variant="primary" :loading="savingDoc" :disabled="loadingDoc || !!editorError || !draft.title.trim() || !draft.markdown.trim()"
           @click="saveDoc">保存文档</Button>
       </template>
-    </Drawer>
+    </Modal>
   </div>
 </template>
 
@@ -68,11 +60,11 @@
 import { onMounted, ref } from 'vue'
 import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
-import Drawer from '@/component/ui/Drawer.vue'
 import Empty from '@/component/ui/Empty.vue'
 import Input from '@/component/ui/Input.vue'
+import Modal from '@/component/ui/Modal.vue'
 import Spinner from '@/component/ui/Spinner.vue'
-import MarkdownContent from '@/component/widget/MarkdownContent.vue'
+import MarkdownEditor from '@/component/widget/MarkdownEditor.vue'
 import type { Announcement, DocSummary, PanelDoc } from '@/types'
 import { confirmDialog } from '@/util/confirm'
 import { del as httpDel, get, post, put } from '@/util/request'
@@ -94,7 +86,6 @@ const editorVisible = ref(false)
 const editorError = ref('')
 const loadingDoc = ref(false)
 const savingDoc = ref(false)
-const preview = ref(false)
 let editorRequest = 0
 
 function applyAnnouncement(value: Announcement | null) {
@@ -146,7 +137,6 @@ async function openEditor(id = '') {
   if (savingDoc.value) return
   const request = ++editorRequest
   draft.value = { id, title: '', markdown: '' }
-  preview.value = false
   editorError.value = ''
   editorVisible.value = true
   loadingDoc.value = !!id
@@ -205,6 +195,5 @@ onMounted(() => {
 .doc-head { margin-bottom: 14px; }
 .doc-head .card-title { margin: 0; }
 .doc-row { padding: 9px 0; border-top: 1px solid var(--c-border); overflow-wrap: anywhere; }
-.preview-actions { justify-content: flex-start; margin-bottom: 12px; }
-.preview { background: var(--c-inset); }
+.publish-note { font-size: 12.5px; margin: 8px 0 0; }
 </style>
