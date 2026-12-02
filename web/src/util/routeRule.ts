@@ -41,9 +41,6 @@ export function routeRuleBody(form: ReturnType<typeof ruleForm>): RouteRule {
     }
     matches.port = ports.map(Number)
   }
-  if (!Object.keys(matches).length) {
-    throw new Error('至少需要一个匹配条件（规则集/域名/IP/端口）')
-  }
   return {
     ...matches,
     action: form.action,

@@ -191,7 +191,8 @@
     <!-- 节点分流 -->
     <Drawer v-model:visible="routeVisible" :title="`节点分流 · ${routeServer?.name ?? ''}`" width="640px">
       <p class="muted" style="margin: 0 0 14px; font-size: 12.5px">
-        以下规则只在该节点生效，对该节点全体用户生效。
+        以下列出指定此节点且不限用户的规则。
+        <RouterLink v-if="routeServer" :to="{ path: '/routes', query: { node: routeServer.sid } }">查看此节点完整规则并排序 →</RouterLink>
       </p>
       <RuleScopePanel v-if="routeVisible && routeServer" :node-sid="routeServer.sid" />
       <template #footer>

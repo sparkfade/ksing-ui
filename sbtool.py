@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -942,8 +942,6 @@ def cmd_route(args):
             mf["port"] = args.port
         if mf:
             entry.update(mf)
-        if not entry.get("rule_set") and not mf:
-            die("需要至少一个匹配条件: --set 或 --domain/--suffix/--keyword/--regex/--ipcidr/--port")
         if args.user:
             ul = parse_users_arg(base, args.user)
             entry["users"] = ul
@@ -1637,6 +1635,12 @@ def node_outbound(tag, n):
     return ob
 
 
+def node_rule_indices(rules, sid):
+    """节点视图与配置下发共用顺序；未单独排过序的规则按基础顺序追加。"""
+    indices = [i for i, r in enumerate(rules) if not r.get("nodes") or sid in r["nodes"]]
+    return sorted(indices, key=lambda i: rules[i].get("_node_rank", {}).get(sid, float("inf")))
+
+
 def build_server_config(base, sid):
     """生成下发给某节点的完整 sing-box 配置 (裸核, 仅 anytls 入站 + ss 分流出站)。
     返回 (cfg, meta), meta 含 rulesets 同步清单 [{tag,file,sha256,size}]"""
@@ -1660,11 +1664,8 @@ def build_server_config(base, sid):
     unames = set(users)
     # 过滤规则: 按节点 (nodes 为空=所有节点) 与按用户 (取交集, 交集空则规则不生效)
     rules_in = []
-    for r in rc.get("rules", []):
-        nscope = [x for x in (r.get("nodes") or []) if x]
-        if nscope and sid not in nscope:
-            continue
-        r = dict(r)
+    for index in node_rule_indices(rc.get("rules", []), sid):
+        r = dict(rc["rules"][index])
         if r.get("users"):
             uscope = [u for u in r["users"] if u in unames]
             if not uscope:
@@ -1758,7 +1759,7 @@ def build_server_config(base, sid):
         for k in ("domain", "domain_suffix", "domain_keyword", "domain_regex"):
             if r.get(k):
                 dr[k] = r[k] if len(r[k]) > 1 else r[k][0]
-        if not dr:
+        if not dr and any(r.get(k) for k in ("rule_set", "ip_cidr", "port")):
             continue
         if r.get("users"):
             dr["auth_user"] = r["users"] if len(r["users"]) > 1 else r["users"][0]
@@ -2136,6 +2137,7 @@ def build_config(base):
     users = {k: u for k, u in all_users.items() if u.get("enable", True)}
     nodes = load_json(P["nodes"], {})
     rc = load_json(P["routes"], {"rules": [], "final": None})
+    rc["rules"] = [r for r in rc["rules"] if not r.get("nodes")]  # 本地配置不继承远端节点专属规则
     cat = load_json(P["catalog"], {})
 
     if not users:
@@ -2228,7 +2230,7 @@ def build_config(base):
         for k in ("domain", "domain_suffix", "domain_keyword", "domain_regex"):
             if r.get(k):
                 dr[k] = r[k] if len(r[k]) > 1 else r[k][0]
-        if not dr:
+        if not dr and any(r.get(k) for k in ("rule_set", "ip_cidr", "port")):
             continue
         if r.get("users"):
             dr["auth_user"] = r["users"] if len(r["users"]) > 1 else r["users"][0]

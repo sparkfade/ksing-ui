@@ -5,13 +5,19 @@
       <div class="spacer"></div>
       <Button variant="primary" @click="openAdd">添加用户</Button>
     </div>
-    <p class="page-sub">在线表示用户在至少一个节点有活动连接。状态每 10 秒刷新。<span v-if="statusStale">刷新失败，当前显示上一次的状态。</span></p>
+    <p class="page-sub">点击用户查看流量和当前连接。状态每 10 秒刷新。<span v-if="statusStale">刷新失败，当前显示上一次的状态。</span></p>
 
     <div class="card">
+      <div class="toolbar user-filters">
+        <Input v-model="query" label="查找用户" placeholder="用户名、邮箱或备注" />
+        <Select v-model="statusFilter" label="状态" :options="statusOptions" />
+        <span class="muted">{{ filteredUsers.length }} / {{ users.length }} 位用户</span>
+      </div>
       <Spinner v-if="loading" />
       <Empty v-else-if="!users.length" text="暂无用户">
         <Button small variant="primary" @click="openAdd">添加第一个用户</Button>
       </Empty>
+      <Empty v-else-if="!filteredUsers.length" text="没有符合条件的用户" />
       <div v-else class="table-wrap">
         <table class="tbl">
           <thead>
@@ -21,15 +27,14 @@
               <th style="min-width: 170px">计费用量 / 额度</th>
               <th>到期时间</th>
               <th>重置日</th>
-              <th>订阅 token</th>
               <th>启用</th>
               <th style="width: 330px">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="u in users" :key="u.name">
+            <tr v-for="u in filteredUsers" :key="u.name" class="user-row" @click="openDetail(u.name)">
               <td>
-                <Badge>{{ u.name }}</Badge>
+                <button type="button" class="user-name" :aria-label="`查看 ${u.name} 的用量与连接`" @click.stop="openDetail(u.name)">{{ u.name }} ›</button>
                 <div v-if="u.email" class="muted meta-line note-clip" :title="u.email">{{ u.email }}</div>
                 <div v-if="u.note" class="faint meta-line note-clip" :title="u.note">{{ u.note }}</div>
               </td>
@@ -44,14 +49,8 @@
               </td>
               <td class="mono" :class="{ 'over-red': isExpired(u) }">{{ u.expire_at ? fmtTime(u.expire_at) : '永久' }}</td>
               <td class="muted">{{ u.reset_day ? `每月 ${u.reset_day} 号` : '不重置' }}</td>
-              <td>
-                <div class="row tight">
-                  <span class="mono muted">{{ u.token.slice(0, 6) }}…</span>
-                  <CopyButton :text="u.token" small />
-                </div>
-              </td>
-              <td><Toggle :model-value="u.enable" @update:model-value="toggleEnable(u, $event)" /></td>
-              <td>
+              <td @click.stop><Toggle :model-value="u.enable" @update:model-value="toggleEnable(u, $event)" /></td>
+              <td @click.stop>
                 <div class="row tight">
                   <Button small @click="openLink(u)">订阅</Button>
                   <Button small @click="openEdit(u)">编辑</Button>
@@ -66,6 +65,10 @@
         </table>
       </div>
     </div>
+
+    <Drawer v-model:visible="detailVisible" :title="`用量与连接 · ${detailName}`" width="620px">
+      <UserUsagePanel v-if="detailVisible" :key="detailName" :name="detailName" />
+    </Drawer>
 
     <!-- 添加用户 -->
     <Drawer v-model:visible="addVisible" title="添加用户">
@@ -89,6 +92,8 @@
     <!-- 订阅与节点 -->
     <Drawer v-model:visible="linkVisible" :title="`订阅 · ${current?.name ?? ''}`" width="580px">
       <template v-if="current">
+        <h4 class="sec">订阅 Token</h4>
+        <div class="row tight"><span class="mono muted">{{ current.token.slice(0, 6) }}…</span><CopyButton :text="current.token" small /></div>
         <h4 class="sec">AnyTLS 密码</h4>
         <div class="row tight">
           <span class="mono">{{ revealed.has(current.name) ? current.password : '••••••••' }}</span>
@@ -235,14 +240,31 @@ import CodeBox from '@/component/widget/CodeBox.vue'
 import CopyButton from '@/component/widget/CopyButton.vue'
 import QrCode from '@/component/widget/QrCode.vue'
 import RuleScopePanel from '@/component/widget/RuleScopePanel.vue'
+import UserUsagePanel from '@/component/widget/UserUsagePanel.vue'
 import { del as httpDel, get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
 import { fmtBytes, fmtTime } from '@/util/format'
 import { toast } from '@/util/toast'
 import { subscriptionEntries } from '@/util/subscriptions'
+import { statusLabels } from '@/util/userStatus'
 import type { ListedUser, NodeInfo, RoutesData, ServerItem, TrafficStat, UserInfo, UserStatus } from '@/types'
 
 const users = ref<ListedUser[]>([])
+const query = ref('')
+const statusFilter = ref('')
+const statusOptions = [{ value: '', label: '全部状态' },
+  ...Object.entries(statusLabels).map(([value, s]) => ({ value, label: s.text }))]
+const filteredUsers = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return users.value.filter(u => (!statusFilter.value || u.status === statusFilter.value)
+    && [u.name, u.email, u.note].some(v => (v || '').toLowerCase().includes(q)))
+})
+const detailName = ref('')
+const detailVisible = ref(false)
+function openDetail(name: string) {
+  detailName.value = name
+  detailVisible.value = true
+}
 const statusStale = ref(false)
 const loading = ref(true)
 const saving = ref(false)
@@ -349,14 +371,6 @@ function useCls(u: UserInfo): string {
   if (p >= 60) return 'y'
   return ''
 }
-
-const statusLabels = {
-  online: { color: 'green', text: '在线' },
-  offline: { color: 'dim', text: '离线' },
-  expired: { color: 'yellow', text: '到期' },
-  exhausted: { color: 'red', text: '耗尽' },
-  disabled: { color: 'dim', text: '禁用' },
-} as const
 
 function tsToLocalInput(ts: number): string {
   const d = new Date(ts * 1000)
@@ -669,6 +683,11 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.user-filters { align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
+.user-filters > span { padding-bottom: 8px; font-size: 12px; }
+.user-row { cursor: pointer; }
+.user-name { font: inherit; font-weight: 650; color: var(--c-primary); border: 0; background: transparent; padding: 4px 0; cursor: pointer; }
+.user-name:hover { text-decoration: underline; }
 .use {
   display: flex;
   flex-direction: column;

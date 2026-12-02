@@ -255,12 +255,82 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("PUT", "/api/routes/0", body=data)[0], 401)
         self.assertEqual(self.request("PUT", "/api/routes/0", token=self.user, body=data)[0], 403)
         self.assertEqual(self.request("PUT", "/api/routes/5", token=self.admin, body=data)[0], 404)
-        for invalid in ({"domain": []}, {"domain": "example.com"}, {"port": [0]}, {"port": [True]},
+        for invalid in ({"domian": ["typo"]}, {"domain": "example.com"}, {"port": [0]}, {"port": [True]},
                         {"rule_set": ["missing"]}, {"users": ["missing"]}, {"nodes": ["missing"]},
                         {"outbound": "missing"}, {"dns": "missing"}, {"action": "unknown"}):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.request("PUT", "/api/routes/0", token=self.admin, body={**data, **invalid})[0], 400)
         self.assertEqual(self.routes(), before)
+
+    def test_node_order_is_independent_and_catchall_keeps_scope(self):
+        other = "dddd1234"
+        nodes = sbtool.load_servers(self.base)
+        nodes[other] = {**nodes[self.SID], "name": "second"}
+        sbtool.save_servers(self.base, nodes)
+        first = self.add_route(domain=["first.example"], outbound="direct")
+        other_only = self.add_route(nodes=[other], domain=["other.example"], action="reject")
+        shared = self.add_route(action="route", outbound="direct", dns="remote")
+        local = self.add_route(nodes=[self.SID], users=["alice"], action="reject")
+        before = self.routes()
+        move = {"node": self.SID, "index": shared, "dir": -1, "order_version": before["order_version"]}
+        change = lambda b, token: self.request("POST", "/api/routes/move", token=token, body=b)[0]
+        self.assertEqual(change(move, self.user), 403)
+        self.assertEqual(change({**move, "index": other_only}, self.admin), 400)
+        self.assertEqual(change(move, self.admin), 200)
+        self.assertEqual(change(move, self.admin), 409)
+        after = self.routes()
+        self.assertEqual(after["node_orders"], {self.SID: [shared, first, local]})
+        self.assertEqual(after["rules"], before["rules"])
+        self.assertNotEqual(after["order_version"], before["order_version"])
+        def configs(sid):
+            return sbtool.build_server_config(self.base, sid)[0]
+        catchall = {"action": "route", "outbound": "direct"}
+        self.assertEqual(configs(self.SID)["route"]["rules"][-3:],
+                         [catchall, {"domain": "first.example", **catchall}, {"auth_user": "alice", "action": "reject"}])
+        self.assertEqual(configs(other)["route"]["rules"][-3:],
+                         [{"domain": "first.example", **catchall}, {"domain": "other.example", "action": "reject"}, catchall])
+        self.assertEqual(configs(self.SID)["dns"]["rules"], [{"action": "route", "server": "remote"}])
+        self.assertEqual(self.request("PUT", f"/api/routes/{shared}", token=self.admin,
+                                      body={"action": "reject", "version": after["rule_versions"][shared]})[0], 200)
+        self.assertEqual(configs(self.SID)["route"]["rules"][-3], {"action": "reject"})
+        self.assertEqual(self.request("DELETE", f"/api/routes/{other_only}", token=self.admin)[0], 200)
+        self.assertEqual(self.routes()["node_orders"][self.SID], [1, 0, 2])
+        self.assertEqual(change({"node": self.SID, "reset": True}, self.admin), 200)
+        self.assertEqual(self.routes()["node_orders"], {})
+        self.assertEqual(self.request("DELETE", f"/api/servers/{self.SID}", token=self.admin)[0], 200)
+        self.assertFalse(any(r.get("auth_user") for r in configs(other)["route"]["rules"]))
+        self.assertEqual(len(self.routes()["rules"]), 2)
+
+    def test_user_usage_details_mix_billing_history_and_live_nodes_without_credentials(self):
+        path = "/api/users/alice/usage"
+        self.assertEqual(self.request("GET", path)[0], 401)
+        self.assertEqual(self.request("GET", path, token=self.user)[0], 403)
+        self.assertEqual(self.request("GET", "/api/users/unknown/usage", token=self.admin)[0], 404)
+        read = lambda: json.loads(self.request("GET", path, token=self.admin)[2])
+        self.assertEqual(read()["nodes"], [])
+        servers = sbtool.load_servers(self.base)
+        second = "dddd1234"
+        tok = "c" * 64
+        servers[second] = {**servers[self.SID], "name": "discount", "token_hash": sbtool.hash_server_token(tok),
+                           "traffic_multiplier_pct": 50}
+        servers[self.SID]["traffic_multiplier_pct"] = 200
+        sbtool.save_servers(self.base, servers)
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [60, 40]}, online_users=["alice"])
+        self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
+        self.presence_report(tok, stats={"alice": [20, 10]}, online_users=["alice"])
+        detail = read()
+        self.assertEqual(detail["traffic"], {"up": 10, "down": 5})
+        self.assertEqual(detail["lifetime"], {"up": 130, "down": 85})
+        self.assertEqual([(n["sid"], n["up"], n["down"]) for n in detail["nodes"]],
+                         [(self.SID, 60, 40), (second, 20, 10)])
+        self.assertEqual({n["sid"] for n in detail["connected"]}, {self.SID, second})
+        self.assertNotRegex(json.dumps(detail), r'(?i)password|token|sub_url')
+        self.presence_report(tok, online_users=[])
+        self.assertEqual([n["sid"] for n in read()["connected"]], [self.SID])
+        with patch.object(server.time, "time", return_value=server.time.time()+40):
+            self.assertEqual(read()["connected"], [])
+        self.assertEqual(self.request("DELETE", f"/api/servers/{second}", token=self.admin)[0], 200)
+        self.assertEqual(read()["nodes"][1]["name"], "已删除节点")
 
     def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
         self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)

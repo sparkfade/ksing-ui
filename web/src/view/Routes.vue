@@ -43,15 +43,23 @@
     </div>
 
     <div class="card">
-      <h3 class="card-title">规则列表<span class="sub">{{ data.rules.length }} 条</span></h3>
+      <h3 class="card-title">规则优先级<span class="sub">{{ visibleRules.length }} 条</span></h3>
+      <div class="toolbar scope-picker">
+        <Select v-model="nodeFilter" label="服务器节点视图" :disabled="saving"
+          :options="[...serverOptions, { label: '全部规则 · 基础顺序', value: '' }]" />
+        <Button v-if="nodeFilter && data.node_orders[nodeFilter]" small :disabled="saving" @click="reorder({ reset: true })">恢复基础顺序</Button>
+      </div>
+      <p class="muted scope-note">{{ nodeFilter ? '包含此节点的专属规则和共享规则。上移、下移只调整本节点的顺序。' : '基础顺序对未单独排序的节点生效。' }}</p>
       <Spinner v-if="loading" />
-      <Empty v-else-if="!data.rules.length" text="暂无规则，全部流量走默认出口">
+      <Empty v-else-if="!visibleRules.length" text="此视图暂无分流规则">
         <Button small variant="primary" @click="openAdd()">添加第一条规则</Button>
       </Empty>
       <div v-else class="rule-list">
-        <div v-for="(r, i) in data.rules" :key="i" class="rule-card">
-          <span class="idx mono muted">{{ i + 1 }}</span>
+        <div v-for="({ r, index }, pos) in visibleRules" :key="index" class="rule-card">
+          <span class="idx mono muted">{{ pos + 1 }}</span>
           <div class="rule-cond">
+            <strong v-if="!r.rule_set?.length && !condText(r).length" class="chip">全部流量</strong>
+            <span v-if="!r.nodes?.length" class="chip">所有节点</span>
             <span v-for="s in r.rule_set" :key="'s' + s" class="chip purple">{{ s }}</span>
             <span v-for="u in r.users" :key="'u' + u" class="chip green">👤 {{ u }}</span>
             <span v-for="n in r.nodes" :key="'n' + n" class="chip">⛁ {{ serverName(n) }}</span>
@@ -61,19 +69,19 @@
           <Badge v-else :color="r.outbound === 'direct' ? 'dim' : 'cyan'">{{ r.outbound }}</Badge>
           <Badge v-if="r.dns" color="purple">dns:{{ r.dns }}</Badge>
           <div class="row rule-acts">
-            <Button small :disabled="saving || i === 0" title="上移" @click="move(i, -1)">↑</Button>
-            <Button small :disabled="saving || i === data.rules.length - 1" title="下移" @click="move(i, 1)">↓</Button>
-            <Button small :disabled="saving" @click="openEdit(i)">编辑</Button>
-            <Button small variant="danger" :disabled="saving" @click="delRule(i)">删除</Button>
+            <Button small :disabled="saving || pos === 0" aria-label="上移" @click="reorder({ index, dir: -1 })">↑</Button>
+            <Button small :disabled="saving || pos === visibleRules.length - 1" aria-label="下移" @click="reorder({ index, dir: 1 })">↓</Button>
+            <Button small :disabled="saving" @click="openEdit(index)">编辑</Button>
+            <Button small variant="danger" :disabled="saving" @click="delRule(index, pos)">删除</Button>
           </div>
         </div>
       </div>
     </div>
 
-    <Drawer v-model:visible="editorVisible" :title="editing ? `编辑第 ${editing.index + 1} 条规则` : '添加规则'" width="500px">
+    <Drawer v-model:visible="editorVisible" :title="editing ? '编辑分流规则' : '添加规则'" width="500px">
       <p class="muted" style="margin: 0 0 14px; font-size: 12.5px">
-        各条件之间为「与」关系，至少需要一个匹配条件（规则集/域名/IP/端口）。
-        {{ editing ? '保存后保留原有优先级。' : '规则追加到列表末尾。' }}
+        匹配条件可全部留空：所选节点、用户范围内，所有走到这条规则的流量均执行该动作。
+        {{ editing ? '修改内容对它的所有生效节点有效，排序不变。' : '规则追加到列表末尾。' }}
       </p>
       <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
 
@@ -158,7 +166,15 @@ import type { NodeInfo, RoutesData, RulesetItem, ServerItem, UserInfo } from '@/
 
 const route = useRoute()
 
-const data = ref<RoutesData>({ rules: [], rule_versions: [], final: null, user_final: {}, effective_final: 'direct' })
+const data = ref<RoutesData>({ rules: [], rule_versions: [], order_version: '', node_orders: {}, final: null, user_final: {}, effective_final: 'direct' })
+const nodeFilter = ref('')
+const visibleRules = computed(() => {
+  const { rules, node_orders } = data.value
+  const sid = nodeFilter.value
+  const indices = node_orders[sid] ?? rules.flatMap((r, i) =>
+    !sid || !r.nodes?.length || r.nodes.includes(sid) ? [i] : [])
+  return indices.map(index => ({ index, r: rules[index] }))
+})
 const nodes = ref<Record<string, NodeInfo>>({})
 const servers = ref<ServerItem[]>([])
 const userNames = ref<string[]>([])
@@ -179,7 +195,8 @@ const setBuilding = ref(false)
 const form = reactive(ruleForm())
 
 const serverOptions = computed(() =>
-  servers.value.map((s) => ({ label: `${s.name} (${s.sid})`, value: s.sid })),
+  servers.value.map((s) => ({ label: `${s.name} (${s.sid})`, value: s.sid }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')),
 )
 
 function serverName(sid: string): string {
@@ -285,27 +302,30 @@ async function delUserFinal(user: string) {
   }
 }
 
-async function move(index: number, dir: -1 | 1) {
+async function reorder(change: { index: number; dir: -1 | 1 } | { reset: true }) {
   saving.value = true
   try {
-    await post('/api/routes/move', { index, dir })
+    await post('/api/routes/move', { ...change, node: nodeFilter.value, order_version: data.value.order_version })
     await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+    if (e instanceof ApiError && e.status === 409) await load()
   } finally {
     saving.value = false
   }
 }
 
-async function delRule(index: number) {
-  if (!(await confirmDialog(`确定删除第 ${index + 1} 条规则？`))) return
+async function delRule(index: number, pos: number) {
+  const version = data.value.rule_versions[index]
+  if (!(await confirmDialog(`删除当前视图第 ${pos + 1} 条规则？它将从所有生效节点移除。`))) return
   saving.value = true
   try {
-    await httpDel(`/api/routes/${index}`)
+    await httpDel(`/api/routes/${index}`, { version })
     toast('已删除', 'success')
     await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+    if (e instanceof ApiError && (e.status === 409 || e.status === 404)) await load()
   } finally {
     saving.value = false
   }
@@ -323,7 +343,7 @@ function openEditor(values: ReturnType<typeof ruleForm>) {
 
 function openAdd(preset?: string) {
   editing.value = undefined
-  openEditor(ruleForm(preset ? { rule_set: [preset] } : undefined))
+  openEditor(ruleForm({ rule_set: preset ? [preset] : [], nodes: nodeFilter.value ? [nodeFilter.value] : [] }))
 }
 
 function openEdit(index: number) {
@@ -415,11 +435,17 @@ async function saveRule() {
 onMounted(async () => {
   await load()
   const preset = route.query.set
+  const requested = route.query.node
+  nodeFilter.value = serverOptions.value.find(s => s.value === requested)?.value ??
+    (preset ? '' : serverOptions.value[0]?.value ?? '')
   if (typeof preset === 'string' && preset) openAdd(preset)
 })
 </script>
 
 <style scoped>
+.scope-picker { align-items: end; flex-wrap: wrap; }
+.scope-picker .field { min-width: min(260px, 100%); }
+.scope-note { font-size: 13px; margin: 8px 0 16px; }
 .grid2 {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));

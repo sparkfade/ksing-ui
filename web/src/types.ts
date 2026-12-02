@@ -46,6 +46,19 @@ export interface UserInfo {
 
 export type UserStatus = 'online' | 'offline' | 'expired' | 'exhausted' | 'disabled'
 export type ListedUser = UserInfo & { status: UserStatus }
+export interface UserUsage {
+  name: string
+  status: UserStatus
+  as_of: number
+  traffic: TrafficStat
+  lifetime: TrafficStat
+  traffic_limit: number
+  reset_day: number
+  expire_at: number
+  since: number
+  connected: { sid: string; name: string; at: number }[]
+  nodes: (TrafficStat & { sid: string; name: string })[]
+}
 
 export interface FamilyStatus {
   enabled: boolean
@@ -172,6 +185,8 @@ export interface RouteRule {
 export interface RoutesData {
   rules: RouteRule[]
   rule_versions: string[]
+  node_orders: Record<string, number[]>
+  order_version: string
   final: string | null
   user_final: Record<string, string>
   effective_final: string

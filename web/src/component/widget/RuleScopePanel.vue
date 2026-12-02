@@ -24,6 +24,7 @@
     <h4 ref="editorHeading" class="add-title">{{ editing ? `编辑第 ${editing.index + 1} 条规则` : '添加规则' }}</h4>
     <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
     <p v-else-if="editing" class="muted">保留原有优先级、用户和节点范围。如需调整范围，请到「分流规则」页编辑。</p>
+    <p class="muted">不填匹配条件即对范围内的全部流量执行动作。</p>
     <div class="form-grid">
       <div class="fw">
         <span class="lbl">规则集<i class="hint">搜索选择；未下载项点击后自动下载</i></span>
@@ -88,6 +89,7 @@ const props = defineProps<{
 
 const rules = ref<RouteRule[]>([])
 const versions = ref<string[]>([])
+const nodeOrder = ref<number[]>()
 const nodeTags = ref<string[]>([])
 const servers = ref<ServerItem[]>([])
 const loading = ref(true)
@@ -114,8 +116,8 @@ const reject = computed({
 })
 
 const scopedRules = computed(() =>
-  rules.value
-    .map((rule, index) => ({ rule, index }))
+  (nodeOrder.value ?? rules.value.map((_, index) => index))
+    .map(index => ({ rule: rules.value[index], index }))
     .filter(({ rule }) => {
       if (props.nodeSid) return rule.nodes?.includes(props.nodeSid) && !rule.users?.length
       if (props.userName) return rule.users?.includes(props.userName)
@@ -141,6 +143,7 @@ async function load() {
       get<ServerItem[]>('/api/servers'),
     ])
     rules.value = rc.rules
+    nodeOrder.value = props.nodeSid ? rc.node_orders[props.nodeSid] : undefined
     versions.value = rc.rule_versions
     nodeTags.value = Object.keys(nd).sort()
     servers.value = sv
@@ -240,7 +243,7 @@ async function delRule(index: number) {
   if (!(await confirmDialog(`确定删除第 ${index + 1} 条规则？`))) return
   saving.value = true
   try {
-    await httpDel(`/api/routes/${index}`)
+    await httpDel(`/api/routes/${index}`, { version: versions.value[index] })
     const target = editing.value
     if (target?.index === index) resetEditor()
     else if (target && target.index > index) target.stale = true

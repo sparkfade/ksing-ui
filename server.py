@@ -1035,19 +1035,20 @@ def checked_user_email(users, name, value):
         raise ApiError(str(e)) from e
 
 
-def online_user_names(settings, now):
-    online = set()
+def connected_nodes(servers, settings, now):
+    online = {}
     ttl = max(30, 2 * settings["node_heartbeat_interval"] + 10)
-    for srv in sbtool.load_servers(BASE).values():
+    for sid, srv in servers.items():
         if not srv["enabled"] or not srv["token_hash"] or srv.get("sb_running") is False:
             continue
         if not 0 <= now - srv.get("presence_at", 0) < ttl:
             continue
         snapshot = srv.get("online_users", [])
-        if srv["users_mode"] == "all":
-            online.update(snapshot)
-        elif srv["users_mode"] == "selected":
-            online.update(set(srv["users"]).intersection(snapshot))
+        if srv["users_mode"] == "selected":
+            snapshot = set(srv["users"]).intersection(snapshot)
+        if srv["users_mode"] != "none":
+            for name in snapshot:
+                online.setdefault(name, []).append(sid)
     return online
 
 
@@ -1064,7 +1065,7 @@ def user_list_status(name, u, usage, online, now):
 def h_users_status(ctx):
     """列表轮询只取状态及本周期用量，不重复生成链接或传输凭据。"""
     now = time.time()
-    online = online_user_names(sbtool.get_settings(BASE), now)
+    online = connected_nodes(sbtool.load_servers(BASE), sbtool.get_settings(BASE), now)
     traffic = sbtool.load_traffic(BASE)
     result = {}
     for name, u in sbtool.load_users(BASE).items():
@@ -1077,7 +1078,7 @@ def h_users_list(ctx):
     s = sbtool.get_settings(BASE)
     users = sbtool.load_users(BASE)
     now = time.time()
-    online = online_user_names(s, now)
+    online = connected_nodes(sbtool.load_servers(BASE), s, now)
     host = request_host_port(ctx.headers)
     scheme = "https" if ctx.headers.get("X-Forwarded-Proto") == "https" else "http"
     rows = []
@@ -1086,6 +1087,36 @@ def h_users_list(ctx):
         row["status"] = user_list_status(n, u, row["traffic"], online, now)
         rows.append(row)
     return 200, rows
+
+
+def h_user_usage(ctx):
+    name = ctx.match.group(1)
+    u = sbtool.load_users(BASE).get(name)
+    if u is None:
+        raise ApiError("用户不存在", 404)
+    now = time.time()
+    servers = sbtool.load_servers(BASE)
+    online = connected_nodes(servers, sbtool.get_settings(BASE), now)
+    t = sbtool.load_traffic(BASE)
+    usage = sbtool.effective_usage(BASE, name, t)
+    rows = []
+    for sid, counters in t["servers"].items():
+        stat = counters.get("users", {}).get(name)
+        if stat is None:
+            continue
+        srv = servers.get(sid)
+        rows.append({"sid": sid, "name": srv["name"] if srv else "已删除节点",
+                     "up": stat["up"], "down": stat["down"]})
+    rows.sort(key=lambda r: (-(r["up"] + r["down"]), r["sid"]))
+    return 200, {
+        "name": name, "status": user_list_status(name, u, usage, online, now), "as_of": int(now),
+        "traffic": usage, "lifetime": t["users"].get(name, {"up": 0, "down": 0}),
+        "traffic_limit": u["traffic_limit"], "reset_day": u["reset_day"], "expire_at": u["expire_at"],
+        "since": t["offsets"].get(name, {}).get("since", 0),
+        "connected": [{"sid": sid, "name": servers[sid]["name"], "at": servers[sid]["presence_at"]}
+                      for sid in online.get(name, [])],
+        "nodes": rows,
+    }
 
 
 def h_users_add(ctx):
@@ -1260,6 +1291,10 @@ def h_routes_list(ctx):
     s = sbtool.get_settings(BASE)
     rc["effective_final"] = rc.get("final") or s.get("final", "direct")
     rc["rule_versions"] = [route_version(rule) for rule in rc["rules"]]
+    rc["order_version"] = route_version(rc["rules"])
+    custom = {sid for r in rc["rules"] for sid in r.get("_node_rank", {})}
+    rc["node_orders"] = {sid: sbtool.node_rule_indices(rc["rules"], sid) for sid in custom}
+    rc["rules"] = [{k: v for k, v in r.items() if k != "_node_rank"} for r in rc["rules"]]
     return 200, rc
 
 
@@ -1276,6 +1311,10 @@ def route_strings(b, key):
 
 
 def validate_route_rule(b):
+    allowed = {"rule_set", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr",
+               "port", "nodes", "users", "action", "outbound", "dns", "version"}
+    if b.keys() - allowed:
+        raise ApiError("未知分流字段: %s" % ", ".join(sorted(b.keys() - allowed)))
     entry = {}
     sets = route_strings(b, "rule_set")
     if sets:
@@ -1300,8 +1339,6 @@ def validate_route_rule(b):
                 raise ApiError("端口必须为 1–65535 的整数")
             parsed_ports.append(port)
         entry["port"] = parsed_ports
-    if not entry:
-        raise ApiError("需要至少一个匹配条件")
     users = route_strings(b, "users")
     if users:
         all_users = sbtool.load_users(BASE)
@@ -1355,7 +1392,12 @@ def h_routes_update(ctx):
         # 面板提交打开编辑器时的版本，避免列表移动或其他操作后覆盖错误的规则。
         if "version" in ctx.body and ctx.body["version"] != route_version(rules[idx]):
             raise ApiError("规则已被修改或移动，请重新打开编辑", 409)
-        rules[idx] = validate_route_rule(ctx.body)
+        updated = validate_route_rule(ctx.body)
+        ranks = {sid: rank for sid, rank in rules[idx].get("_node_rank", {}).items()
+                 if not updated.get("nodes") or sid in updated["nodes"]}
+        if ranks:
+            updated["_node_rank"] = ranks
+        rules[idx] = updated
         sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
     return 200, {"ok": True, "index": idx}
 
@@ -1366,6 +1408,8 @@ def h_routes_del(ctx):
         rc = routes_data()
         if not (0 <= idx < len(rc["rules"])):
             raise ApiError("序号越界", 404)
+        if "version" in ctx.body and ctx.body["version"] != route_version(rc["rules"][idx]):
+            raise ApiError("规则已变更，请刷新列表", 409)
         del rc["rules"][idx]
         sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
     return 200, {"ok": True}
@@ -1373,14 +1417,35 @@ def h_routes_del(ctx):
 
 def h_routes_move(ctx):
     b = ctx.body
-    idx = int(b.get("index", -1))
-    d = int(b.get("dir", 0))
     with PROC_LOCK:
         rc = routes_data()
-        j = idx + d
-        if not (0 <= idx < len(rc["rules"])) or not (0 <= j < len(rc["rules"])):
-            raise ApiError("无法移动")
-        rc["rules"][idx], rc["rules"][j] = rc["rules"][j], rc["rules"][idx]
+        rules = rc["rules"]
+        if "order_version" in b and b["order_version"] != route_version(rules):
+            raise ApiError("规则顺序已变更，请刷新后重试", 409)
+        sid = b.get("node", "")
+        if not isinstance(sid, str) or (sid and sid not in sbtool.load_servers(BASE)):
+            raise ApiError("节点不存在", 404)
+        indices = sbtool.node_rule_indices(rules, sid) if sid else list(range(len(rules)))
+        if sid and b.get("reset") is True:
+            for rule in rules:
+                ranks = rule.get("_node_rank", {})
+                ranks.pop(sid, None)
+                if not ranks:
+                    rule.pop("_node_rank", None)
+        else:
+            idx, d = b.get("index"), b.get("dir")
+            if type(idx) is not int or idx not in indices or type(d) is not int or d not in (-1, 1):
+                raise ApiError("无法移动")
+            i = indices.index(idx)
+            j = i + d
+            if not 0 <= j < len(indices):
+                raise ApiError("已到列表边界")
+            if sid:
+                indices[i], indices[j] = indices[j], indices[i]
+                for rank, index in enumerate(indices):
+                    rules[index].setdefault("_node_rank", {})[sid] = rank
+            else:
+                rules[i], rules[j] = rules[j], rules[i]
         sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
     return 200, {"ok": True}
 
@@ -1910,11 +1975,14 @@ def h_servers_del(ctx):
         # 清理分流规则中对该节点的引用
         rc = routes_data()
         changed = False
-        for r in rc.get("rules", []):
+        for r in list(rc["rules"]):
+            if sid in r.get("_node_rank", {}):
+                del r["_node_rank"][sid]
+                changed = True
             if r.get("nodes") and sid in r["nodes"]:
                 r["nodes"] = [n for n in r["nodes"] if n != sid]
                 if not r["nodes"]:
-                    r.pop("nodes")
+                    rc["rules"].remove(r)  # 不能把已删除节点的专属规则扩大成全局规则
                 changed = True
         if changed:
             sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
@@ -2673,6 +2741,7 @@ ROUTES = [
     ("GET", r"/api/agent-info", h_agent_info, "admin"),
     ("GET", r"/api/users", h_users_list, "admin"),
     ("GET", r"/api/users/status", h_users_status, "admin"),
+    ("GET", r"/api/users/([^/]+)/usage", h_user_usage, "admin"),
     ("POST", r"/api/users", h_users_add, "admin"),
     ("PUT", r"/api/users/([^/]+)", h_users_update, "admin"),
     ("PUT", r"/api/users/([^/]+)/servers", h_users_servers, "admin"),
