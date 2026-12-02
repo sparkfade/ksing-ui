@@ -25,7 +25,9 @@ class TrafficBillingTests(unittest.TestCase):
         big = (1 << 60) - 1
         sbtool.add_traffic(self.base, "premium", {"alice": [big, 100]})
         self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 150 + big * 205 // 100, "down": 585})
-        self.assertEqual(sbtool.load_traffic(self.base)["servers"]["premium"]["users"]["alice"], {"up": big, "down": 100})
+        node_user = sbtool.load_traffic(self.base)["servers"]["premium"]["users"]["alice"]
+        self.assertEqual(node_user, {"up": big, "down": 100, "billed": {
+            "up": big * 205 // 100, "down": 205, "tracked_up": big, "tracked_down": 100}})
 
     def test_concurrent_nodes_small_reports_and_duplicate_retries(self):
         # 同一用户在两个节点的余数分别相加；每笔取整或节点间并发覆盖都会少记。
@@ -42,6 +44,10 @@ class TrafficBillingTests(unittest.TestCase):
         for node in ("discount", "premium"):
             self.assertEqual(sums["servers"][node]["up"], 36)
             self.assertEqual(sums["servers"][node]["down"], 48)
+        for name, total in sums["users"].items():
+            for direction in ("up", "down"):
+                self.assertEqual(sum(node["users"][name]["billed"][direction] for node in sums["servers"].values()),
+                                 total[direction])
 
     def test_manual_and_monthly_resets_clear_fraction_before_next_report(self):
         sbtool.save_users(self.base, {"alice": {"reset_day": 31}})
@@ -59,3 +65,5 @@ class TrafficBillingTests(unittest.TestCase):
         self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 0, "down": 2})
         server = sbtool.load_traffic(self.base)["servers"]["discount"]
         self.assertEqual((server["up"], server["down"]), (12, 28))
+        self.assertEqual(server["users"]["alice"]["billed"],
+                         {"up": 1, "down": 8, "tracked_up": 12, "tracked_down": 28})

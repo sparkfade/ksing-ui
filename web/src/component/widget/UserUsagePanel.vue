@@ -31,12 +31,8 @@
             @click="selection = 'lifetime'">历史累计</Button>
         </div>
       </div>
-      <dl v-for="row in breakdown" :key="row.label" class="metrics">
-        <div v-for="item in row.items" :key="item.label">
-          <dt>{{ row.label }}{{ item.label }}</dt>
-          <dd>{{ item.bytes === undefined ? '—' : fmtBytes(item.bytes) }}</dd>
-        </div>
-      </dl>
+      <TrafficBreakdown :actual="scope === 'lifetime' ? data.actual_lifetime : data.actual"
+        :billed="scope === 'lifetime' ? data.lifetime : data.traffic" />
       <p class="muted">实际为节点原始传输量；计费按每次上报时的倍率计算。消耗 = 上行 + 下行。</p>
       <p v-if="scope === 'period' && data.actual === null" class="muted">上次重置未记录实际流量的起始值，下次重置后可查看完整周期数据。</p>
     </section>
@@ -50,19 +46,21 @@
       <p v-if="!data.connected.length" class="muted">暂无节点上报该用户的活动连接。</p>
     </section>
 
-    <section>
-      <h4>各节点累计实际流量</h4>
-      <p class="muted">按实际传输量排序，不乘倍率，不随额度重置。</p>
-      <div class="table-wrap" v-if="data.nodes.length">
-        <table class="tbl">
-          <thead><tr><th>节点</th><th>上传</th><th>下载</th><th>合计</th></tr></thead>
-          <tbody><tr v-for="n in data.nodes" :key="n.sid">
-            <td>{{ n.name }}<small class="node-id">{{ n.sid }}</small></td>
-            <td>{{ fmtBytes(n.up) }}</td><td>{{ fmtBytes(n.down) }}</td><td>{{ fmtBytes(n.up + n.down) }}</td>
-          </tr></tbody>
-        </table>
-      </div>
-      <p v-else class="muted">暂无流量记录。</p>
+    <section aria-label="各节点累计流量">
+      <h4>各节点累计流量</h4>
+      <p class="muted">按实际消耗排序。每个节点分别显示实际与计费累计，不随额度重置。</p>
+      <p v-if="!data.nodes.length" class="muted">暂无节点流量记录。</p>
+      <article v-for="n in data.nodes" :key="n.sid" class="node-usage" :aria-label="`${n.name} · ${n.sid}`">
+        <div class="row wrap">
+          <h5>{{ n.name }}</h5><code class="node-id">{{ n.sid }}</code>
+          <Badge v-if="n.billing_partial" color="yellow">{{ n.billed ? '计费仅含已记录部分' : '无按节点计费记录' }}</Badge>
+        </div>
+        <TrafficBreakdown :actual="n" :billed="n.billed" />
+      </article>
+      <p v-if="data.unattributed_billing.up || data.unattributed_billing.down" class="muted">
+        未归属节点的计费：上行 {{ fmtBytes(data.unattributed_billing.up) }} · 下行 {{ fmtBytes(data.unattributed_billing.down) }}
+        · 消耗 {{ fmtBytes(data.unattributed_billing.up + data.unattributed_billing.down) }}。这部分已计入用户历史总额。
+      </p>
     </section>
   </template>
 </template>
@@ -72,10 +70,11 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Spinner from '@/component/ui/Spinner.vue'
+import TrafficBreakdown from '@/component/widget/TrafficBreakdown.vue'
 import { fmtBytes, fmtTime } from '@/util/format'
 import { ApiError, get } from '@/util/request'
 import { statusLabels } from '@/util/userStatus'
-import type { TrafficStat, UserUsage } from '@/types'
+import type { UserUsage } from '@/types'
 
 const props = defineProps<{ name: string }>()
 const data = ref<UserUsage>()
@@ -83,19 +82,6 @@ const error = ref('')
 const busy = ref(false)
 const selection = ref<'period' | 'lifetime'>()
 const scope = computed(() => selection.value ?? (data.value?.actual === null ? 'lifetime' : 'period'))
-function metrics(label: string, pair: TrafficStat | null) {
-  return { label, items: [
-    { label: '上行', bytes: pair?.up },
-    { label: '下行', bytes: pair?.down },
-    { label: '消耗', bytes: pair ? pair.up + pair.down : undefined },
-  ] }
-}
-const breakdown = computed(() => {
-  const u = data.value
-  if (!u) return []
-  const all = scope.value === 'lifetime'
-  return [metrics('实际', all ? u.actual_lifetime : u.actual), metrics('计费', all ? u.lifetime : u.traffic)]
-})
 const used = computed(() => (data.value?.traffic.up ?? 0) + (data.value?.traffic.down ?? 0))
 const pct = computed(() => Math.min(100, 100 * used.value / (data.value?.traffic_limit || 1)))
 let timer: ReturnType<typeof setInterval>
@@ -131,11 +117,11 @@ p { margin: 8px 0; font-size: 13px; }
 .amount { color: var(--c-text-dim); margin-bottom: 10px; }
 .amount strong { font-size: 27px; color: var(--c-text); }
 .detail-heading { margin: 0; }
-.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; padding: 10px; border: 1px solid var(--c-border); border-radius: var(--r-md); font-size: 12px; color: var(--c-text-dim); }
-.metrics dd { color: var(--c-text); font-weight: 650; font-size: 15px; margin: 4px 0 0; }
+.node-usage { margin: 12px 0; padding: 12px; border-radius: var(--r-md); background: var(--c-card); border: 1px solid var(--c-border); }
+.node-usage h5 { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .connected { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
 .connected { border-bottom: 1px dashed var(--c-border); }
 .connected code, .node-id { color: var(--c-text-dim); }
-.node-id { display: block; }
+.node-id { font-size: 12px; }
 .error { color: var(--c-red); }
 </style>

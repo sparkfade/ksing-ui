@@ -59,7 +59,8 @@ export interface UserUsage {
   expire_at: number
   since: number
   connected: { sid: string; name: string; at: number }[]
-  nodes: (TrafficStat & { sid: string; name: string })[]
+  nodes: (TrafficStat & { sid: string; name: string; billed: TrafficStat | null; billing_partial: boolean })[]
+  unattributed_billing: TrafficStat
 }
 
 export interface FamilyStatus {

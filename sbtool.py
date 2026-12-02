@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1901,7 +1901,7 @@ def _roll_traffic_periods(t, users, now):
 
 
 def add_traffic(base, sid, stats, report_id="", now=None):
-    """按节点倍率记用户用量，节点及节点下各用户保留实测字节；report_id 用于重试去重。
+    """同时记用户总账、节点实际流量及其扣除的计费流量；report_id 用于重试去重。
     返回 True=本次已记账, False=重复报告已忽略。带文件锁保证并发安全"""
     import fcntl
     P = paths(base)
@@ -1940,6 +1940,12 @@ def add_traffic(base, sid, stats, report_id="", now=None):
                 su = sv["users"].setdefault(name, {"up": 0, "down": 0})
                 su["up"] += up
                 su["down"] += down
+                # 记录本笔实际扣除的整数，保证跨节点累积小数时也与用户总账一致。
+                billed = su.setdefault("billed", {"up": 0, "down": 0, "tracked_up": 0, "tracked_down": 0})
+                billed["up"] += billed_up
+                billed["down"] += billed_down
+                billed["tracked_up"] += up
+                billed["tracked_down"] += down
                 changed = True
             if report_id:
                 sv["last_report_id"] = report_id

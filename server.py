@@ -1100,16 +1100,24 @@ def h_user_usage(ctx):
     online = connected_nodes(servers, sbtool.get_settings(BASE), now)
     t = sbtool.load_traffic(BASE)
     usage = sbtool.effective_usage(BASE, name, t)
+    lifetime = t["users"].get(name, {"up": 0, "down": 0})
     rows = []
     for sid, counters in t["servers"].items():
         stat = counters.get("users", {}).get(name)
         if stat is None:
             continue
         srv = servers.get(sid)
+        billed = stat.get("billed", {})
+        billing_partial = any(billed.get(f"tracked_{k}", 0) != stat[k] for k in ("up", "down"))
         rows.append({"sid": sid, "name": srv["name"] if srv else "已删除节点",
-                     "up": stat["up"], "down": stat["down"]})
+                     "up": stat["up"], "down": stat["down"], "billing_partial": billing_partial,
+                     "billed": ({"up": billed.get("up", 0), "down": billed.get("down", 0)}
+                                if billed or not billing_partial else None)})
     rows.sort(key=lambda r: (-(r["up"] + r["down"]), r["sid"]))
     actual_total = {k: sum(r[k] for r in rows) for k in ("up", "down")}
+    # 老账本有用户历史计费总额，却没有按节点的计费记录，差额不分摊、不按现倍率重算。
+    unattributed = {k: max(0, lifetime.get(k, 0) - sum((r["billed"] or {}).get(k, 0) for r in rows))
+                    for k in ("up", "down")}
     offset = t["offsets"].get(name)
     # 旧版重置只保存计费基线；倍率可随时间变化，不能据此反推实际用量。
     actual = None
@@ -1119,7 +1127,7 @@ def h_user_usage(ctx):
         actual = {k: max(0, total - offset["actual"][k]) for k, total in actual_total.items()}
     return 200, {
         "name": name, "status": user_list_status(name, u, usage, online, now), "as_of": int(now),
-        "traffic": usage, "lifetime": t["users"].get(name, {"up": 0, "down": 0}),
+        "traffic": usage, "lifetime": lifetime, "unattributed_billing": unattributed,
         "actual": actual, "actual_lifetime": actual_total,
         "traffic_limit": u["traffic_limit"], "reset_day": u["reset_day"], "expire_at": u["expire_at"],
         "since": t["offsets"].get(name, {}).get("since", 0),

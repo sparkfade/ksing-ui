@@ -338,6 +338,9 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(detail["actual_lifetime"], {"up": 80, "down": 50})
         self.assertEqual([(n["sid"], n["up"], n["down"]) for n in detail["nodes"]],
                          [(self.SID, 60, 40), (second, 20, 10)])
+        self.assertEqual([n["billed"] for n in detail["nodes"]], [{"up": 120, "down": 80}, {"up": 10, "down": 5}])
+        self.assertFalse(any(n["billing_partial"] for n in detail["nodes"]))
+        self.assertEqual(detail["unattributed_billing"], {"up": 0, "down": 0})
         self.assertEqual({n["sid"] for n in detail["connected"]}, {self.SID, second})
         self.assertNotRegex(json.dumps(detail), r'(?i)password|token|sub_url')
         self.presence_report(tok, online_users=[])
@@ -346,11 +349,12 @@ class SettingsHTTPTests(unittest.TestCase):
             self.assertEqual(read()["connected"], [])
         self.assertEqual(self.request("DELETE", f"/api/servers/{second}", token=self.admin)[0], 200)
         self.assertEqual(read()["nodes"][1]["name"], "已删除节点")
+        self.assertEqual(read()["nodes"][1]["billed"], {"up": 10, "down": 5})
         self.assertEqual(read()["actual_lifetime"], detail["actual_lifetime"])
 
     def test_legacy_billing_offset_does_not_imply_actual_bytes(self):
         t = {"users": {"alice": {"up": 120, "down": 80}},
-             "servers": {self.SID: {"users": {"alice": {"up": 60, "down": 40}}}},
+             "servers": {self.SID: {"up": 60, "down": 40, "users": {"alice": {"up": 60, "down": 40}}}},
              "offsets": {"alice": {"up": 50, "down": 50, "since": 123}}}
         sbtool.save_json(sbtool.paths(self.base)["traffic"], t)
         def read():
@@ -359,8 +363,24 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertIsNone(detail["actual"])
         self.assertEqual(detail["actual_lifetime"], {"up": 60, "down": 40})
         self.assertEqual(detail["traffic"], {"up": 70, "down": 30})
+        self.assertIsNone(detail["nodes"][0]["billed"])
+        self.assertTrue(detail["nodes"][0]["billing_partial"])
+        self.assertEqual(detail["unattributed_billing"], {"up": 120, "down": 80})
         sbtool.reset_user_usage(self.base, "alice")
         self.assertEqual(read()["actual"], {"up": 0, "down": 0})
+        self.assertEqual(self.request("PUT", f"/api/servers/{self.SID}", token=self.admin,
+                                      body={"traffic_multiplier": 1.5})[0], 200)
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [10, 20]}, report_id="f" * 32)
+        self.assertEqual(self.request("PUT", f"/api/servers/{self.SID}", token=self.admin,
+                                      body={"traffic_multiplier": 2})[0], 200)
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [10, 20]}, report_id="f" * 32)
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [10, 20]}, report_id="d" * 32)
+        detail = read()
+        self.assertEqual(detail["nodes"][0]["billed"], {"up": 35, "down": 70})
+        self.assertTrue(detail["nodes"][0]["billing_partial"])
+        self.assertEqual(detail["unattributed_billing"], {"up": 120, "down": 80})
+        self.assertEqual(detail["lifetime"], {"up": 155, "down": 150})
+        self.assertEqual(detail["actual_lifetime"], {"up": 80, "down": 80})
 
     def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
         self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)
