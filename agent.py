@@ -39,7 +39,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 MAX_AGENT_BYTES = 1024 * 1024
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
@@ -749,7 +749,8 @@ def apply_agent_settings(resp):
 
 
 def pull_config(state, wait=0):
-    cur = state.get("hash", "")
+    cfg_path = os.path.join(DIR, "config.json")
+    cur = state.get("hash", "") if os.path.isfile(cfg_path) else ""
     resp = api_json("GET", "/agent/config?hash=%s&wait=%d" % (cur, wait), timeout=wait + 45)
     self_update(resp)
     apply_agent_settings(resp)  # 独立于 core 配置；心跳调整不需要重启 sing-box
@@ -757,33 +758,30 @@ def pull_config(state, wait=0):
         return False
     sync_rulesets(resp.get("rulesets", []))
     ensure_cert_files(resp["config"])
-    cfg_path = os.path.join(DIR, "config.json")
-    tmp = cfg_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(resp["config"], f, ensure_ascii=False, indent=2)
-    os.chmod(tmp, 0o600)  # 配置含全部密码
+    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=DIR)  # 从创建起即 0600
     try:
-        # check 卡死会永久挂死拉取线程 (看门狗只覆盖主循环), 必须有超时
-        r = subprocess.run([BIN, "check", "-c", tmp], capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
-        r = subprocess.CompletedProcess([], 1, "", "sing-box check 超时 (60s), 疑似二进制或存储异常")
-    if r.returncode != 0:
-        os.remove(tmp)
-        log("配置校验失败, 保留旧配置: %s" % (r.stdout + r.stderr).strip()[-500:])
-        return None  # 应用失败 (区别于未变更), 调用方需退避
-    # 计划内重启会清空 sing-box 累计计数器；先查询并上报未结算增量，
-    # 否则上次 push 到本次配置切换之间的流量会永久丢失。
-    if not flush_traffic_before_restart(state):
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(resp["config"], f, ensure_ascii=False, indent=2)
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        if singbox_running():
-            LAST_ERROR[0] = "核心仍在运行但无法读取流量统计，暂缓应用新配置以保护流量"
-            log("重启前无法取得流量快照，暂缓应用配置")
+            r = subprocess.run([BIN, "check", "-c", tmp], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            r = subprocess.CompletedProcess([], 1, "", "sing-box check 超时 (60s)")
+        if r.returncode != 0:
+            LAST_ERROR[0] = "配置校验失败: %s" % (r.stdout + r.stderr).strip()[-240:]
+            log(LAST_ERROR[0])
             return None
-        log("核心未运行，无未结算计数器，继续应用配置")
-    os.replace(tmp, cfg_path)
+        if not flush_traffic_before_restart(state):
+            if singbox_running():
+                LAST_ERROR[0] = "核心仍在运行但无法读取流量统计，暂缓应用新配置以保护流量"
+                log(LAST_ERROR[0])
+                return None
+            log("核心未运行，继续应用已校验的配置")
+        os.replace(tmp, cfg_path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
     restart_singbox()
     state["hash"] = resp["hash"]
     save_state(state)
@@ -865,6 +863,8 @@ def flush_traffic_before_restart(state):
             if load_pending():
                 log("旧 pending 尚未确认，暂不生成新快照")
                 return False
+        if not os.path.isfile(os.path.join(DIR, "config.json")) and not singbox_running():
+            return True  # 首次安装：尚无运行的核心，也没有待确认的流量
         try:
             current, epoch = _sample_traffic(required=True)
             snapshot = _build_traffic_snapshot(current, epoch)
@@ -960,14 +960,15 @@ def query_online_users():
 
 def _report(state, require_snapshot=False):
     pending = load_pending()
+    running = singbox_running()
     report_id = pending["id"] if pending else ""
     target = pending.get("target") if pending else None
     target_epoch = pending.get("epoch", "") if pending else ""
+    stats = {}
     if pending:
         # 上轮未获确认: 重试同一 ID/增量; core 新流量仍累计, 不会丢失。
         stats = pending["stats"]
-    else:
-        stats = {}
+    elif running or require_snapshot or os.path.isfile(os.path.join(DIR, "config.json")):
         current, epoch = _sample_traffic(required=require_snapshot)
         if current is not None:
             snapshot = _build_traffic_snapshot(current, epoch)
@@ -984,7 +985,7 @@ def _report(state, require_snapshot=False):
         "agent_update_https": IS_HTTPS,
         "agent_update_error": AGENT_UPDATE_ERROR,
         "last_error": LAST_ERROR[0],
-        "sb_running": singbox_running(),
+        "sb_running": running,
     }
     if report_id:
         body["report_id"] = report_id
@@ -1073,7 +1074,8 @@ def main():
         deadline = time.time() + 180  # DNS 创建与生效需要时间, 最长等 3 分钟
         while True:
             try:
-                pull_config(state)
+                if pull_config(state) is None:
+                    raise RuntimeError(LAST_ERROR[0] or "节点配置未应用")
                 break
             except Exception as e:  # noqa: BLE001
                 msg = str(e)

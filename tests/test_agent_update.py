@@ -139,6 +139,7 @@ class AgentUpdateTests(unittest.TestCase):
     def test_https_pull_really_reexecutes_new_agent_on_unchanged_config(self):
         with self.tls_panel() as (url, ca, calls):
             self.configure(url, ca)
+            (self.dir / "config.json").write_text("{}")
             runner = subprocess.run([sys.executable, "-c",
                                      'import agent; agent.pull_config({"hash":"same"})'],
                                     cwd=self.dir, capture_output=True, text=True, timeout=10, check=True)

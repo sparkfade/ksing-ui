@@ -224,6 +224,7 @@ if $PYBIN "$DIR/agent.py" --once; then
     exit 1
   fi
 else
-  echo "首次配置拉取失败, 请检查面板连通性后重试: $PYBIN $DIR/agent.py --once"
+  echo "首次配置未成功应用，请查看上方错误。修复后续装（无需重新兑换令牌）："
+  echo "  $PYBIN $DIR/agent.py --once && systemctl enable --now k-sing ksing-agent"
   exit 1
 fi
