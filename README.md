@@ -24,7 +24,7 @@ AnyTLS 中控面板：纯官方 sing-box 裸核节点 + 集中配置下发 + v2r
 - **三级分流**：全局规则 / 节点级（对该节点全体用户生效）/ 用户级（单独增删），出站为 Shadowsocks 节点池
 - **证书管理**：节点 sing-box 原生 ACME(Let's Encrypt）自动申请续签；IPv4/IPv6 使用不同域名并分别校验 A/AAAA，IPv6 未就绪只暂停该族；也支持 IP 自签（selfip）与显式 unsafe
 - **Cloudflare DNS**：CF Token 只存中控（接口只写不回显），节点上报 IP 后中控自动建 A/AAAA 记录并随 IP 变化更新；v4/v6 域名强制分离
-- **流量统计**：v2ray StatsService(gRPC）按用户/节点累计，仪表盘排名
+- **流量统计**：节点记录实际传输量和实时速率；用户用量、订阅剩余额度和超额停用按节点倍率计算。
 - **订阅**：按用户生成 sing-box / mihomo(Clash) / v2rayN 三格式（UA 嗅探或 `?type=`）；管理员可修改客户端模板、订阅 host/路径和 UA 白名单
 - **面板账号**：普通用户可用用户名或绑定邮箱，加同一个面板密码登录，只能查看自己的节点和订阅。管理员创建或编辑用户时可选填邮箱；用户可在「我的 → 账号设置」直接绑定、更换或解绑邮箱，也可修改面板密码。账号设置在桌面端右栏，手机端位于欢迎栏下方。邮箱不区分大小写、不可重复绑定；不发送验证码，也不支持邮箱验证码登录。未绑定邮箱的老账号仍可使用用户名登录。
 - **广播与文档**：管理员可发布登录广播，并用 Markdown 编辑用户文档。后台预览与用户阅读页使用相同的渲染规则，支持表格对齐、任务列表、删除线和自动链接；代码块右上角可一键复制，保留缩进和换行。编辑器支持一键插入常用格式，以及源码和预览实时对照。
@@ -82,6 +82,7 @@ python3 /opt/ksing-ui/server.py --dir /etc/ksing-ui --listen 0.0.0.0 --port 8080
 - **分流规则**：全局页管全局；节点「分流」抽屉管节点级；用户「分流」抽屉管用户级 + 专属默认出口。规则可原位编辑，保持匹配优先级；要调整生效用户或节点范围，请在全局分流列表编辑。
 - **规则集**：内置 sing-geoip / sing-geosite / meta-rules-dat / cn-domain-list 等来源，`sbtool.py update` 全量下载，面板可搜索
 - **用户**：添加用户（可设面板密码让其登录看自己订阅）；订阅三格式地址一键复制/重置
+- **流量倍率（v1.1.0）**：在「服务器节点 → 添加 / 编辑 → 流量倍率」设置，范围 `0.01–100`，最多两位小数。新旧节点默认 `1.0x`；`2.0x` 节点上传 40 GB、下载 60 GB，用户计费为 80 + 120 = **200 GB**，节点实际流量仍是 **100 GB**。非标准倍率会标在用户节点链接及订阅名称中。面板按每次新上报的增量计费，修改倍率不会重算历史；无需升级节点 Agent。手动或按月重置仅清零本周期用户用量。
 - **证书页**：所有节点证书状态一览（过期时间/剩余天数/签发者）
 - **广播与文档**：在后台「广播与文档」发布或撤下广播。普通用户登录时弹出，3 秒后可「关闭」或对当前版本「不再提示」。广播内容更新后再次提示，已登录用户会自动刷新；文档保存后可在用户面板顶部「文档」阅读。
 
@@ -97,7 +98,7 @@ python3 /opt/ksing-ui/server.py --dir /etc/ksing-ui --listen 0.0.0.0 --port 8080
 
 ```bash
 python3 sbtool.py --dir /etc/ksing-ui user add alice          # 加用户
-python3 sbtool.py --dir /etc/ksing-ui srv add hk --port 443 --domain hk4.example.com --domain6 hk6.example.com  # 双栈节点
+python3 sbtool.py --dir /etc/ksing-ui srv add hk --port 443 --domain hk4.example.com --domain6 hk6.example.com --traffic-multiplier 2.0  # 2.0x 双栈节点
 python3 sbtool.py --dir /etc/ksing-ui srv add v6 --port 443 --ip-mode ipv6 --domain6 hk6.example.com        # 纯 IPv6 节点
 python3 sbtool.py --dir /etc/ksing-ui node import 'ss://...'  # 导入 SS 出站
 python3 sbtool.py --dir /etc/ksing-ui route add --suffix .cn --to direct

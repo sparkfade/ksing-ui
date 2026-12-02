@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1039,6 +1039,17 @@ def hash_server_token(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def multiplier_percent(value):
+    """外部十进制倍率 → 整数百分比；计费过程不用浮点数。"""
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", text):
+        whole, _, frac = text.partition(".")
+        pct = int(whole) * 100 + int(frac.ljust(2, "0"))
+        if 1 <= pct <= 10000:
+            return pct
+    raise ValueError("流量倍率须为 0.01–100 之间的数，最多两位小数")
+
+
 def load_servers(base):
     raw = load_json_strict(paths(base)["servers"], {})
     out = {}
@@ -1050,6 +1061,7 @@ def load_servers(base):
         srv.setdefault("token_hash", "")
         srv.setdefault("install_hash", "")      # 一次性安装令牌哈希 (激活兑换后移除)
         srv.setdefault("port", 443)
+        srv.setdefault("traffic_multiplier_pct", 100)  # 旧节点及默认节点按 1.0x
         srv.setdefault("sni", "")
         srv.setdefault("domain", "")           # IPv4 域名 (acme 模式; 需 A 记录)
         srv.setdefault("domain6", "")          # IPv6 域名 (acme 双栈/纯 IPv6; 需 AAAA 记录)
@@ -1847,6 +1859,12 @@ def _load_traffic_for_update(base):
     return t
 
 
+def _reset_usage_offset(t, name, now):
+    tot = t["users"].get(name, {})
+    t["offsets"][name] = {"up": tot.get("up", 0), "down": tot.get("down", 0), "since": now}
+    t.get("remainders", {}).pop(name, None)  # 不把上一周期不足一字节的用量带入新周期
+
+
 def _roll_traffic_periods(t, users, now):
     """在已持有 traffic 锁时滚动月重置 offset。必须先于新增量累加执行。"""
     changed = False
@@ -1857,15 +1875,13 @@ def _roll_traffic_periods(t, users, now):
         ps = period_start(rd, now)
         off = t["offsets"].get(name)
         if not off or off.get("since", 0) < ps:
-            tot = t["users"].get(name, {})
-            t["offsets"][name] = {"up": tot.get("up", 0),
-                                  "down": tot.get("down", 0), "since": now}
+            _reset_usage_offset(t, name, now)
             changed = True
     return changed
 
 
 def add_traffic(base, sid, stats, report_id="", now=None):
-    """累加节点流量增量; report_id 用于响应丢失后的安全重试去重。
+    """按节点倍率记用户用量，节点及节点下各用户保留实测字节；report_id 用于重试去重。
     返回 True=本次已记账, False=重复报告已忽略。带文件锁保证并发安全"""
     import fcntl
     P = paths(base)
@@ -1877,6 +1893,8 @@ def add_traffic(base, sid, stats, report_id="", now=None):
             sv = t["servers"].setdefault(sid, {"up": 0, "down": 0, "users": {}})
             if report_id and sv.get("last_report_id") == report_id:
                 return False
+            # 以本次报告入账时中控保存的节点倍率为准，agent 只上报原始增量。
+            pct = load_servers(base)[sid]["traffic_multiplier_pct"] if stats else 100
             # 月重置先滚动 offset, 再累加本笔; 否则边界后的第一笔会被新 offset 吃掉。
             changed = _roll_traffic_periods(t, load_users(base), now or time.time())
             for name, pair in stats.items():
@@ -1887,8 +1905,16 @@ def add_traffic(base, sid, stats, report_id="", now=None):
                 if up < 0 or down < 0 or up > (1 << 60) or down > (1 << 60):
                     continue
                 u = t["users"].setdefault(name, {"up": 0, "down": 0})
-                u["up"] += up
-                u["down"] += down
+                # 跨节点、跨报告累积每个方向的百分之一字节；大计数器也保持精确。
+                rem = t.get("remainders", {}).get(name, {})
+                billed_up, ru = divmod(up * pct + rem.get("up", 0), 100)
+                billed_down, rd = divmod(down * pct + rem.get("down", 0), 100)
+                u["up"] += billed_up
+                u["down"] += billed_down
+                if ru or rd:
+                    t.setdefault("remainders", {})[name] = {"up": ru, "down": rd}
+                elif rem:
+                    del t["remainders"][name]
                 sv["up"] += up
                 sv["down"] += down
                 su = sv["users"].setdefault(name, {"up": 0, "down": 0})
@@ -1919,7 +1945,7 @@ def period_start(reset_day, now=None):
     import datetime
     n = datetime.datetime.fromtimestamp(now or time.time())
     y, m = n.year, n.month
-    if n.day < reset_day:
+    if n.day < min(reset_day, calendar.monthrange(y, m)[1]):
         # 回退到上个月
         m -= 1
         if m == 0:
@@ -2008,9 +2034,7 @@ def reset_user_usage(base, name):
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             t = _load_traffic_for_update(base)
-            tot = t["users"].get(name, {})
-            t["offsets"][name] = {"up": tot.get("up", 0), "down": tot.get("down", 0),
-                                  "since": int(time.time())}
+            _reset_usage_offset(t, name, int(time.time()))
             save_json(P["traffic"], t)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
@@ -2316,7 +2340,7 @@ def cmd_srv(args):
                 die("纯 IPv6 节点需要 --domain6 (IPv6 域名)")
         servers[sid] = {
             "name": args.name, "token_hash": hash_server_token(token),
-            "port": args.port,
+            "port": args.port, "traffic_multiplier_pct": args.traffic_multiplier,
             "domain": domain, "domain6": domain6,
             "ip_mode": ip_mode, "cert_mode": cert_mode,
             "acme_email": args.acme_email or "",
@@ -2358,8 +2382,8 @@ def cmd_srv(args):
         for sid, srv in servers.items():
             st = "在线" if time.time() - srv.get("last_seen", 0) < 120 else "离线"
             flags = "" if srv.get("enabled", True) else " [禁用]"
-            print("%s  %-16s port:%-6d users:%-8s %s%s" % (
-                sid, srv["name"], srv["port"],
+            print("%s  %-16s port:%-6d 倍率:%sx users:%-8s %s%s" % (
+                sid, srv["name"], srv["port"], srv["traffic_multiplier_pct"] / 100,
                 ",".join(srv.get("users", [])) or "全部", st, flags))
 
 # ---------------------------------------------------------------- argparse
@@ -2475,6 +2499,8 @@ def main():
     pa = ss.add_parser("add", help="添加节点, 生成一次性 token")
     pa.add_argument("name", help="节点名, 如 香港-01")
     pa.add_argument("--port", type=int, required=True, help="AnyTLS 监听端口")
+    pa.add_argument("--traffic-multiplier", type=multiplier_percent, default="1.0",
+                    help="用户流量倍率 (0.01–100, 默认 1.0)")
     pa.add_argument("--domain", help="IPv4 域名 (需 A 记录指向节点, 自动申请/续签证书)")
     pa.add_argument("--domain6", help="IPv6 域名 (需 AAAA 记录指向节点)")
     pa.add_argument("--ip-mode", choices=["dual", "ipv4", "ipv6"], default="dual",

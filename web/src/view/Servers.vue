@@ -22,7 +22,7 @@
               <th>证书</th>
               <th>状态</th>
               <th>用户</th>
-              <th>流量</th>
+              <th>实际流量 / 倍率</th>
               <th>启用</th>
               <th style="width: 290px">操作</th>
             </tr>
@@ -78,7 +78,12 @@
                 <Badge v-else-if="s.users_mode === 'all'" color="dim">全部</Badge>
                 <Badge v-else color="cyan" :title="s.users.join('\n')" style="cursor: default">{{ s.users.length }} 人</Badge>
               </td>
-              <td class="mono">↑{{ fmtBytes(s.traffic?.up) }} ↓{{ fmtBytes(s.traffic?.down) }}</td>
+              <td class="mono">
+                ↑{{ fmtBytes(s.traffic?.up) }} ↓{{ fmtBytes(s.traffic?.down) }}
+                <div class="meta-line"><Badge :color="s.traffic_multiplier === 1 ? 'dim' : 'cyan'">
+                  {{ fmtMultiplier(s.traffic_multiplier) }}
+                </Badge></div>
+              </td>
               <td><Toggle :model-value="s.enabled" @update:model-value="toggleEnable(s, $event)" /></td>
               <td>
                 <div class="row tight">
@@ -101,6 +106,8 @@
       <div class="form-grid">
         <Input v-model="form.name" label="名称" placeholder="如 香港-01" />
         <Input v-model.number="form.port" label="端口" type="number" placeholder="18443" />
+        <Input v-model="form.traffic_multiplier" label="流量倍率" type="number" :min="0.01" :max="100" :step="0.01"
+          hint="1.0x 为标准；2.0x 时实际使用 100 GB 扣除 200 GB 额度。仅影响新上报。" />
         <Select v-model="form.ip_mode" label="网络模式" :options="IP_MODES" />
         <Select v-model="form.cert_mode" label="证书模式" :options="CERT_MODES" />
         <template v-if="form.cert_mode === 'acme'">
@@ -244,6 +251,7 @@ const saving = ref(false)
 const form = reactive({
   name: '',
   port: 18443,
+  traffic_multiplier: 1,
   ip_mode: 'dual' as 'dual' | 'ipv4' | 'ipv6',
   cert_mode: 'acme' as 'acme' | 'selfip' | 'unsafe',
   domain: '',
@@ -256,6 +264,10 @@ const form = reactive({
   note: '',
 })
 const cfTokenSet = ref(false)
+
+function fmtMultiplier(rate: number) {
+  return `${Number.isInteger(rate) ? rate.toFixed(1) : rate}x`
+}
 
 // 与后端 sbtool.derive_v6_domain 同规则: 双栈时 IPv6 域名 = 首段加 -v6
 function deriveV6(d: string): string {
@@ -391,6 +403,7 @@ function openAdd() {
   Object.assign(form, {
     name: '',
     port: 18443,
+    traffic_multiplier: 1,
     ip_mode: 'dual',
     cert_mode: 'acme',
     domain: '',
@@ -413,6 +426,7 @@ function openEdit(s: ServerItem) {
   Object.assign(form, {
     name: s.name,
     port: s.port,
+    traffic_multiplier: s.traffic_multiplier,
     ip_mode: s.ip_mode || 'dual',
     cert_mode: s.cert_mode || (s.domain || s.domain6 ? 'acme' : 'selfip'),
     domain: s.ip_mode === 'ipv6' ? s.domain6 : s.domain,
@@ -436,6 +450,11 @@ async function save() {
   const port = Number(form.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     toast('端口需为 1-65535 的数字', 'error')
+    return
+  }
+  const multiplier = Number(form.traffic_multiplier)
+  if (!(multiplier >= 0.01 && multiplier <= 100) || multiplier !== Number(multiplier.toFixed(2))) {
+    toast('流量倍率须为 0.01–100 之间的数，最多两位小数', 'error')
     return
   }
   if (form.cert_mode === 'acme') {
@@ -470,6 +489,7 @@ async function save() {
       const body: Record<string, unknown> = {
         name: form.name.trim(),
         port,
+        traffic_multiplier: multiplier,
         ip_mode: form.ip_mode,
         users_mode: form.users_mode,
         note: form.note,
@@ -488,6 +508,7 @@ async function save() {
     } else {
       const body: Record<string, unknown> = {
         name: form.name.trim(), port, cert_mode: form.cert_mode, users_mode: form.users_mode,
+        traffic_multiplier: multiplier,
         ip_mode: form.ip_mode,
         dns_managed: form.cert_mode === 'acme' && form.dns_managed,
       }

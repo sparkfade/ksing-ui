@@ -21,6 +21,7 @@
       :disabled="disabled"
       :min="min"
       :max="max"
+      :step="step"
       autocomplete="off"
     />
   </label>
@@ -38,6 +39,7 @@ withDefaults(
     disabled?: boolean
     min?: number
     max?: number
+    step?: number
   }>(),
   { type: 'text', placeholder: '', rows: 5 },
 )

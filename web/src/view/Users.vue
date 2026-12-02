@@ -18,7 +18,7 @@
             <tr>
               <th>用户</th>
               <th>状态</th>
-              <th style="min-width: 170px">用量</th>
+              <th style="min-width: 170px">计费用量 / 额度</th>
               <th>到期时间</th>
               <th>重置日</th>
               <th>订阅 token</th>

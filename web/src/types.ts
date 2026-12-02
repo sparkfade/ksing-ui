@@ -89,6 +89,7 @@ export interface ServerItem {
   applied_hash: string
   desired_hash: string
   synced: boolean
+  traffic_multiplier: number
   traffic?: TrafficStat
   domain: string
   cert_mode: '' | 'acme' | 'selfip' | 'unsafe'

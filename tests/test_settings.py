@@ -75,6 +75,69 @@ class SettingsHTTPTests(unittest.TestCase):
     def save_settings(self, **values):
         return self.request("PUT", "/api/settings", body=values, token=self.admin)
 
+    def test_node_multiplier_controls_quota_and_subscriptions_not_bandwidth(self):
+        gib = 1024 ** 3
+        path = "/api/servers/" + self.SID
+        core_hash = sbtool.server_bundle(self.base, self.SID)["hash"]
+        self.assertEqual(self.request("PUT", "/api/users/alice", token=self.admin,
+                                      body={"traffic_limit": 200 * gib})[0], 200)
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"traffic_multiplier": 2})[0], 200)
+        self.assertEqual(sbtool.server_bundle(self.base, self.SID)["hash"], core_hash)
+        for query in ("?type=singbox", "?type=clash", "?format=raw"):
+            self.assertIn("2.0x", self.request("GET", self.sub + query)[2])
+
+        # 真实上报走 HTTP；倍率字段即使被节点夹带也不参与计费。
+        body = {"stats": {"alice": [40 * gib, 60 * gib]}, "report_id": "a" * 32, "traffic_multiplier": 0.01}
+        with patch.object(server, "_RATES", {"servers": {self.SID: {
+            "at": 990, "pending_up": 0, "pending_down": 0}}}), patch.object(server.time, "time", return_value=1000):
+            status, _, result = self.request("POST", "/agent/report", token=self.NODE_TOKEN, body=body)
+            self.assertEqual((status, json.loads(result)["accounted"]), (200, True))
+            rates = server.current_rates()["total"]
+            self.assertEqual((rates["rate_up"], rates["rate_down"]), (4 * gib, 6 * gib))
+        me = json.loads(self.request("GET", "/api/me", token=self.user)[2])
+        self.assertEqual(me["traffic"], {"up": 80 * gib, "down": 120 * gib})
+        self.assertFalse(me["active"])
+        self.assertEqual(me["links"], [])
+        config = json.loads(self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])["config"]
+        self.assertNotIn("alice", [u["name"] for u in config["inbounds"][0]["users"]])
+        status, headers, sub = self.request("GET", self.sub + "?type=singbox")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Subscription-Userinfo"],
+                         f"upload={80*gib}; download={120*gib}; total={200*gib}; expire=0")
+        self.assertIn("流量已耗尽", sub)
+
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"traffic_multiplier": 0.5})[0], 200)
+        self.assertTrue(json.loads(self.request("POST", "/agent/report", token=self.NODE_TOKEN, body=body)[2])["accounted"])
+        self.assertEqual(sbtool.effective_usage(self.base, "alice"), me["traffic"])
+        node = json.loads(self.request("GET", "/api/servers", token=self.admin)[2])[0]
+        self.assertEqual(node["traffic"], {"up": 40 * gib, "down": 60 * gib})
+        self.assertEqual(node["traffic_multiplier"], 0.5)
+        self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
+        body["report_id"] = "b" * 32
+        self.assertTrue(json.loads(self.request("POST", "/agent/report", token=self.NODE_TOKEN, body=body)[2])["accounted"])
+        me = json.loads(self.request("GET", "/api/me", token=self.user)[2])
+        self.assertTrue(me["active"])
+        self.assertIn("0.5x", me["links"][0])
+        self.assertEqual(me["traffic"], {"up": 20 * gib, "down": 30 * gib})
+
+    def test_multiplier_admin_validation_and_legacy_default(self):
+        path = "/api/servers/" + self.SID
+        def nodes():
+            return {n["sid"]: n for n in json.loads(self.request("GET", "/api/servers", token=self.admin)[2])}
+        self.assertEqual(nodes()[self.SID]["traffic_multiplier"], 1)
+        self.assertEqual(self.request("PUT", path, token=self.user, body={"traffic_multiplier": 3})[0], 403)
+        with patch.object(server, "agent_cert_fingerprint", return_value="test"):
+            status, _, body = self.request("POST", "/api/servers", token=self.admin, body={
+                "name": "test", "port": 443, "cert_mode": "selfip", "traffic_multiplier": 1.25})
+        self.assertEqual(status, 200)
+        sid = json.loads(body)["sid"]
+        for bad in (0, -1, True, None, "", [], "NaN", "Infinity", 100.01, 1.234):
+            with self.subTest(value=bad):
+                self.assertEqual(self.request("PUT", "/api/servers/" + sid, token=self.admin,
+                                              body={"traffic_multiplier": bad})[0], 400)
+        self.assertEqual(self.request("PUT", "/api/servers/" + sid, token=self.admin, body={"note": "hello"})[0], 200)
+        self.assertEqual(nodes()[sid]["traffic_multiplier"], 1.25)
+
     def routes(self):
         status, _, body = self.request("GET", "/api/routes", token=self.admin)
         self.assertEqual(status, 200)

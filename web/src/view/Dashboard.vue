@@ -70,7 +70,7 @@
                 <path d="M7 17V7m0 0-3 3m3-3 3 3M17 7v10m0 0-3-3m3 3 3-3" />
               </svg>
             </span>
-            <span>累计流量</span>
+            <span>累计实际流量</span>
           </div>
           <div class="vital-value">
             {{ totalParts.value }}<span class="vital-unit">{{ totalParts.unit }}</span>
@@ -205,7 +205,7 @@
       <div class="dash-grid bottom-grid">
         <section class="card">
           <h3 class="card-title">
-            节点流量
+            节点实际流量
             <span class="sub">{{ servers.length }} 个节点</span>
             <div class="spacer"></div>
             <router-link to="/servers" class="more">管理 →</router-link>
@@ -267,7 +267,7 @@
 
         <section class="card">
           <h3 class="card-title">
-            用户流量
+            用户计费用量
             <span class="sub">Top 10</span>
           </h3>
           <Empty v-if="!userRank.length" text="暂无流量数据" />
@@ -330,8 +330,8 @@ const CHART_H = 180
 const TREND_SAMPLES = 30
 
 const rates = computed(() => traffic.value.rates)
-const totalUp = computed(() => Object.values(traffic.value.users).reduce((a, t) => a + (t?.up || 0), 0))
-const totalDown = computed(() => Object.values(traffic.value.users).reduce((a, t) => a + (t?.down || 0), 0))
+const totalUp = computed(() => Object.values(traffic.value.servers).reduce((a, t) => a + (t?.up || 0), 0))
+const totalDown = computed(() => Object.values(traffic.value.servers).reduce((a, t) => a + (t?.down || 0), 0))
 const totalParts = computed(() => fmtBytesParts(totalUp.value + totalDown.value))
 const totalRateParts = computed(() => fmtBytesParts(
   (rates.value?.total.rate_up || 0) + (rates.value?.total.rate_down || 0),

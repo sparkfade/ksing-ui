@@ -59,7 +59,7 @@ signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIST = os.path.join(ROOT, "web", "dist")
 PANEL_NAME = "KSING-UI"
-PANEL_VERSION = "1.0.0"
+PANEL_VERSION = sbtool.VERSION
 TOKEN_TTL = 7 * 86400
 
 BASE = os.environ.get("SBTOOL_DIR") or os.path.join(ROOT, "sbdata")
@@ -396,6 +396,7 @@ def server_view(sid, srv, traffic=None):
         "sb_running": srv.get("sb_running"),
         "last_error": srv.get("last_error", ""),
         "traffic": {"up": t.get("up", 0), "down": t.get("down", 0)},
+        "traffic_multiplier": srv["traffic_multiplier_pct"] / 100,
     }
 
 
@@ -483,6 +484,8 @@ def user_nodes(name, u):
             display_name = srv.get("name", sid)
             if len(active) > 1:
                 display_name += " | " + ("IPv4" if family == "ipv4" else "IPv6")
+            if srv["traffic_multiplier_pct"] != 100:
+                display_name += " | %sx" % (srv["traffic_multiplier_pct"] / 100)
             link = "anytls://%s@%s:%d?%s#%s" % (
                 urllib.parse.quote(u["password"], safe=""), link_addr, srv["port"], q,
                 urllib.parse.quote(display_name, safe=""))
@@ -1607,6 +1610,11 @@ def h_settings_admin(ctx):
 
 def _validate_server_payload(b, partial=False):
     out = {}
+    if "traffic_multiplier" in b or not partial:
+        try:
+            out["traffic_multiplier_pct"] = sbtool.multiplier_percent(b.get("traffic_multiplier", 1))
+        except ValueError as e:
+            raise ApiError(str(e))
     if "name" in b or not partial:
         name = (b.get("name") or "").strip()
         if not name or len(name) > 32:

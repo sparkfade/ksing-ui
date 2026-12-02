@@ -64,6 +64,7 @@
             <span>↓ {{ fmtBytes(me.traffic?.down || 0) }}</span>
             <span v-if="usagePct">已用 {{ usagePct.toFixed(1) }}%</span>
           </div>
+          <p class="card-note muted">用量按节点倍率扣除；未标注倍率的节点按 1.0x 计算。</p>
         </div>
         <div class="expiry">
           <div class="expiry-label muted">到期时间</div>
