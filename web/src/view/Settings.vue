@@ -62,7 +62,7 @@
             :placeholder="'sing-box/*\nmihomo/*\nv2rayN*'" />
         </div>
         <p class="card-note muted">
-          启用后，缺少或不匹配 User-Agent 的订阅请求返回 403（含浏览器订阅落地页）。主面板不受影响。
+          启用后，缺少或不匹配 User-Agent 的订阅请求返回空白 404（含浏览器订阅落地页）。主面板不受影响。
           UA 可伪造，订阅地址泄露时请重置链接。
         </p>
       </div>

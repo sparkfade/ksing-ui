@@ -137,16 +137,22 @@ class SettingsHTTPTests(unittest.TestCase):
 
     def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
         self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)
+        missing_status, missing_headers, missing_body = self.request(
+            "GET", "/sub/invalid", headers={"User-Agent": "ExactlyThis"})
+        self.assertEqual((missing_status, missing_body), (404, ""))
+        self.assertEqual(missing_headers["Cache-Control"], "no-store")
+        self.assertEqual(missing_headers["Content-Length"], "0")
+        self.assertNotIn("Vary", missing_headers)
         for query in ("", "?type=singbox", "?type=mihomo", "?format=raw", "?type=v2ray"):
             for ua in (None, "unknown", "agent mihomo/1.0", "ExactlyThis/1"):
                 headers = {"Accept": "text/html"}
                 if ua is not None:
                     headers["User-Agent"] = ua
-                status, h, body = self.request("GET", self.sub + query, headers=headers)
-                self.assertEqual(status, 403)
-                self.assertEqual(h["Cache-Control"], "no-store")
-                self.assertEqual(h["Vary"], "User-Agent, Accept")
-                self.assertNotIn("test-proxy-password", body)
+                for path in (self.sub, "/sub/invalid"):
+                    status, h, body = self.request("GET", path + query, headers=headers)
+                    self.assertEqual((status, body), (missing_status, missing_body))
+                    self.assertEqual({k: v for k, v in h.items() if k != "Date"},
+                                     {k: v for k, v in missing_headers.items() if k != "Date"})
         for path, suffix in ((self.sub + "?type=singbox", "json"),
                               (self.sub + "?type=mihomo", "yaml"),
                               (self.sub + "?format=raw", "plain")):
@@ -154,18 +160,19 @@ class SettingsHTTPTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn(suffix, h["Content-Type"])
             self.assertEqual(h["Cache-Control"], "no-store")
+            self.assertEqual(h["Vary"], "User-Agent, Accept")
         self.assertEqual(self.request("GET", self.sub, headers={"User-Agent": "exactlythis"})[0], 200)
-        self.assertEqual(self.request("HEAD", self.sub)[0], 403)
+        self.assertEqual(self.request("HEAD", self.sub)[::2], (404, ""))
+        self.assertEqual(self.request("POST", self.sub, body={})[::2], (404, ""))
         self.assertEqual(self.request("HEAD", self.sub, headers={"User-Agent": "ExactlyThis"})[::2], (200, ""))
         for path, token in (("/", None), ("/api/meta", None), ("/api/me", self.user),
                             ("/api/settings", self.admin), ("/agent/config", self.NODE_TOKEN)):
             self.assertEqual(self.request("GET", path, token=token)[0], 200)
-        self.assertEqual(self.request("GET", "/sub/invalid", headers={"User-Agent": "ExactlyThis"})[0], 404)
 
     def test_user_agent_works_on_custom_route_and_can_be_cleared(self):
         self.assertEqual(self.save_settings(sub_path="feed", sub_user_agents=["sing-box/*"])[0], 200)
         new_path = "/feed/" + self.SUB_TOKEN
-        self.assertEqual(self.request("GET", new_path)[0], 403)
+        self.assertEqual(self.request("GET", new_path)[::2], (404, ""))
         self.assertEqual(self.request("GET", new_path, headers={"User-Agent": "sing-box/1.14"})[0], 200)
         self.assertEqual(self.save_settings(sub_user_agents=[])[0], 200)
         status, headers, body = self.request("GET", new_path, headers={"Accept": "text/html"})

@@ -2654,8 +2654,6 @@ def sub_format(handler):
 
 
 def handle_sub(handler, token, s):
-    if not sub_ua_allowed(handler.headers, s["sub_user_agents"]):
-        raise ApiError("订阅不允许此 User-Agent", 403)
     users = sbtool.load_users(BASE)
     found = None
     for name, u in users.items():
@@ -2664,8 +2662,9 @@ def handle_sub(handler, token, s):
             found = (name, u)
             break
     if not found:
-        handler.send_json(404, {"error": "订阅不存在"})
+        handler.send_text(404, "")
         return
+    handler._subscription_response = True
     name, u = found
     req_host = request_host_port(handler.headers)
     scheme = "https" if handler.headers.get("X-Forwarded-Proto") == "https" else "http"
@@ -2896,10 +2895,11 @@ class Handler(BaseHTTPRequestHandler):
         sub_path = re.escape(s.get("sub_path") or "sub")
         m = re.fullmatch(r"/%s/([A-Za-z0-9_\-]+)" % sub_path, path)
         if m:
-            self._subscription_response = self._private_response = True
-            if self.command not in ("GET", "HEAD"):
+            self._private_response = True
+            if self.command not in ("GET", "HEAD") or not sub_ua_allowed(self.headers, s["sub_user_agents"]):
                 self._drop_unread_body()
-                raise ApiError("订阅只支持 GET", 405)
+                self.send_text(404, "")
+                return
             self.sub_query = query
             handle_sub(self, m.group(1), s)
             return

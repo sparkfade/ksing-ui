@@ -84,13 +84,34 @@
     </Drawer>
 
     <!-- 订阅与节点 -->
-    <Drawer v-model:visible="linkVisible" :title="`订阅 · ${current?.name ?? ''}`">
+    <Drawer v-model:visible="linkVisible" :title="`订阅 · ${current?.name ?? ''}`" width="580px">
       <template v-if="current">
         <h4 class="sec">AnyTLS 密码</h4>
         <div class="row tight">
           <span class="mono">{{ revealed.has(current.name) ? current.password : '••••••••' }}</span>
           <button class="eye" @click="toggleReveal(current.name)">{{ revealed.has(current.name) ? '隐藏' : '显示' }}</button>
           <CopyButton :text="current.password" small />
+        </div>
+
+        <h4 class="sec">订阅地址</h4>
+        <template v-if="subEntries.length">
+          <div v-for="e in subEntries" :key="e.key" class="sub-line">
+            <span class="sub-label">{{ e.label }}</span>
+            <CodeBox :text="e.url" class="sub-box" />
+            <CopyButton :text="e.url" label="复制" />
+          </div>
+          <div class="sub-qr-grid">
+            <figure v-for="e in subEntries" :key="e.key" class="sub-qr">
+              <QrCode :text="e.url" :size="144" role="img" :aria-label="`${e.label} 订阅二维码`" />
+              <figcaption>{{ e.label }}</figcaption>
+            </figure>
+          </div>
+          <p class="muted hint">按客户端类型选择订阅地址；无法识别时会按 UA 自动判断，直接填 v2rayN 那条通常也能用。</p>
+        </template>
+        <p v-else class="muted">暂无订阅地址</p>
+        <div class="row" style="margin-top: 10px">
+          <Button small @click="resetSubToken">重置订阅链接</Button>
+          <span class="muted" style="font-size: 12.5px">旧订阅链接立即失效，需重新分发</span>
         </div>
 
         <h4 class="sec">节点链接</h4>
@@ -105,24 +126,6 @@
           </div>
         </template>
         <p v-else class="muted">暂无可用节点链接（用户不可用或未分配节点）。</p>
-
-        <h4 class="sec">订阅地址</h4>
-        <template v-if="subEntries.length">
-          <div v-for="e in subEntries" :key="e.key" class="sub-line">
-            <span class="sub-label">{{ e.label }}</span>
-            <CodeBox :text="e.url" class="sub-box" />
-            <CopyButton :text="e.url" label="复制" />
-          </div>
-          <div class="qr-row">
-            <QrCode :text="subEntries[0].url" />
-          </div>
-          <p class="muted hint">按客户端类型选择订阅地址；无法识别时会按 UA 自动判断，直接填 v2rayN 那条通常也能用。</p>
-        </template>
-        <p v-else class="muted">暂无订阅地址</p>
-        <div class="row" style="margin-top: 10px">
-          <Button small @click="resetSubToken">重置订阅链接</Button>
-          <span class="muted" style="font-size: 12.5px">旧订阅链接立即失效，需重新分发</span>
-        </div>
 
         <h4 class="sec">可见节点</h4>
         <p class="muted" style="margin: 0 0 10px; font-size: 12.5px">控制该用户的订阅与可用节点；不选 = 全部节点。</p>
@@ -726,6 +729,24 @@ onMounted(load)
 .sub-box {
   flex: 1;
   min-width: 0;
+}
+
+.sub-qr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.sub-qr {
+  margin: 0;
+  text-align: center;
+  color: var(--c-text-dim);
+  font-size: 12.5px;
+}
+
+.sub-qr figcaption {
+  margin-top: 4px;
 }
 
 .hint {
