@@ -15,6 +15,7 @@ ksing-ui server - AnyTLS 入站 + Shadowsocks 分流出站 中控面板后端
 """
 
 import base64
+from collections import deque
 import functools
 import hashlib
 import html
@@ -2035,6 +2036,10 @@ def h_traffic(ctx):
     return 200, t
 
 
+def h_traffic_rates(ctx):
+    return 200, current_rates(include_history=True)
+
+
 # ------------------------------------------------------------------ Cloudflare DNS 同步调度
 
 _DNS_SYNCING = set()           # 正在同步的 sid (防并发重入)
@@ -2085,60 +2090,71 @@ def h_servers_dns_sync(ctx):
 _RATES_LOCK = threading.Lock()
 _RATES = {"servers": {}}
 MIN_RATE_INTERVAL = 2.0  # 连续重试/重启前快照不重复制造速率尖峰
+RATE_STALE_SECONDS = 90  # 心跳可配置到 60 秒
+RATE_HISTORY_SECONDS = 60
+
+
+def _fresh_rate(r, now):
+    return r.get("measured") and 0 <= now - r["at"] <= RATE_STALE_SECONDS
+
+
+def _rate_total(fresh):
+    return {"rate_up": round(sum(r["rate_up"] for r in fresh), 1),
+            "rate_down": round(sum(r["rate_down"] for r in fresh), 1),
+            "sampled_at": int(max((r["at"] for r in fresh), default=0) * 1000)}
 
 
 def note_report_rates(sid, clean):
     """每次节点上报时按增量/间隔计算即时速率 (B/s)"""
-    now = time.time()
     up = sum(p[0] for p in clean.values())
     down = sum(p[1] for p in clean.values())
     with _RATES_LOCK:
+        now = time.time()
         cur = _RATES["servers"].setdefault(sid, {
             "at": 0, "rate_up": 0.0, "rate_down": 0.0,
             "pending_up": 0, "pending_down": 0,
         })
-        if cur["at"]:
-            dt = now - cur["at"]
-            if dt < MIN_RATE_INTERVAL:
-                cur["pending_up"] += up
-                cur["pending_down"] += down
-                return
-            up += cur["pending_up"]
-            down += cur["pending_down"]
-            cur["pending_up"] = 0
-            cur["pending_down"] = 0
-            cur["rate_up"] = up / dt
-            cur["rate_down"] = down / dt
-        cur["at"] = now
+        dt = now - cur["at"]
+        if not cur["at"] or dt < 0 or dt > RATE_STALE_SECONDS:
+            # 首次上报或长时间断流后的第一笔只建基线；已记账的字节不受影响。
+            cur.update(at=now, measured=False, pending_up=0, pending_down=0)
+            return
+        if dt < MIN_RATE_INTERVAL:
+            cur["pending_up"] += up
+            cur["pending_down"] += down
+            return
+        cur.update(at=now, measured=True, rate_up=(up + cur["pending_up"]) / dt,
+                   rate_down=(down + cur["pending_down"]) / dt, pending_up=0, pending_down=0)
+        sample = _rate_total([r for r in _RATES["servers"].values() if _fresh_rate(r, now)])
+        history = _RATES.get("history")
+        if history is None:
+            history = _RATES["history"] = deque(maxlen=RATE_HISTORY_SECONDS)
+        if history and history[-1]["sampled_at"] > sample["sampled_at"]:
+            history.clear()  # 系统时钟回拨
+        if history and history[-1]["sampled_at"] // 1000 == sample["sampled_at"] // 1000:
+            history[-1] = sample
+        else:
+            history.append(sample)
 
 
-def current_rates():
+def current_rates(include_history=False):
     """返回各节点速率及其总和。
 
     总速率必须由所有节点速率相加得到；若拿“最近一次上报的增量”当总量，
     多节点交错上报时会把其他节点的流量漏掉，产生明显跳动。
     """
-    now = time.time()
     with _RATES_LOCK:
-        def pack(r):
-            if not r["at"] or now - r["at"] > 90:  # 超过 90 秒没上报, 速率归零
-                return {"rate_up": 0.0, "rate_down": 0.0, "sampled_at": 0}
-            return {"rate_up": r["rate_up"], "rate_down": r["rate_down"],
-                    "sampled_at": int(r["at"] * 1000)}
-        packed = {sid: pack(r) for sid, r in _RATES["servers"].items()}
-        total_up = sum(r["rate_up"] for r in packed.values())
-        total_down = sum(r["rate_down"] for r in packed.values())
-        return {
-            "total": {"rate_up": round(total_up, 1), "rate_down": round(total_down, 1),
-                      "sampled_at": max((r["sampled_at"] for r in packed.values()),
-                                        default=0)},
-            "servers": {
-                sid: {"rate_up": round(r["rate_up"], 1),
-                      "rate_down": round(r["rate_down"], 1),
-                      "sampled_at": r["sampled_at"]}
-                for sid, r in packed.items()
-            },
-        }
+        now = time.time()
+        fresh = {sid: r for sid, r in _RATES["servers"].items() if _fresh_rate(r, now)}
+        result = {"total": _rate_total(fresh.values()),
+                  "servers": {sid: _rate_total([fresh[sid]] if sid in fresh else [])
+                              for sid in _RATES["servers"]}}
+        if include_history:
+            end = int(now * 1000)
+            history = _RATES.get("history", ())
+            result.update(as_of=end, last_sample_at=history[-1]["sampled_at"] if history else 0,
+                          history=[p for p in history if 0 <= end - p["sampled_at"] <= RATE_HISTORY_SECONDS * 1000])
+        return result
 
 
 # ------------------------------------------------------------------ 系统状态 (3x-ui 风格)
@@ -2745,6 +2761,7 @@ ROUTES = [
     ("POST", r"/api/servers/([0-9a-f]{8})/dns_sync", h_servers_dns_sync, "admin"),
     ("GET", r"/api/servers/([0-9a-f]{8})/config", h_servers_config, "admin"),
     ("GET", r"/api/traffic", h_traffic, "admin"),
+    ("GET", r"/api/traffic/rates", h_traffic_rates, "admin"),
     ("GET", r"/api/system", h_system, "admin"),
     ("GET", r"/api/certs", h_certs, "admin"),
     ("GET", r"/api/agent-info", h_agent_info, "admin"),

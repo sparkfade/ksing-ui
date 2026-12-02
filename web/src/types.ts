@@ -135,7 +135,15 @@ export interface ServerConfigPreview {
 export interface RateStat {
   rate_up: number
   rate_down: number
-  sampled_at?: number
+  sampled_at: number
+}
+
+export interface ThroughputSnapshot {
+  as_of: number
+  last_sample_at: number
+  total: RateStat
+  servers: Record<string, RateStat>
+  history: RateStat[]
 }
 
 export interface TrafficData {

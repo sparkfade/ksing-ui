@@ -137,6 +137,16 @@ class SettingsHTTPTests(unittest.TestCase):
         self.presence_report(self.NODE_TOKEN, online_users=[])
         check("offline")
 
+    def test_throughput_endpoint_is_admin_only_and_skips_ledger(self):
+        url = "/api/traffic/rates"
+        with patch.object(sbtool, "load_traffic", side_effect=AssertionError("实时查询不应读取账本")):
+            for token, status in ((None, 401), (self.user, 403)):
+                self.assertEqual(self.request("GET", url, token=token)[0], status)
+            status, headers, body = self.request("GET", url, token=self.admin)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(set(json.loads(body)), {"as_of", "last_sample_at", "total", "servers", "history"})
+
     def test_node_multiplier_controls_quota_and_subscriptions_not_bandwidth(self):
         gib = 1024 ** 3
         path = "/api/servers/" + self.SID
@@ -727,6 +737,39 @@ class RendererTests(unittest.TestCase):
                 restart.assert_not_called()
             agent.apply_agent_settings({"heartbeat_interval": -1})
             self.assertEqual(agent._report_interval, 37)
+
+
+class ThroughputTests(unittest.TestCase):
+    def test_history_keeps_real_multinode_samples_through_retries_and_stalls(self):
+        with patch.object(server, "_RATES", {"servers": {}}):
+            now = int(server.time.time())
+            def report(sid, offset, up, down):
+                with patch.object(server.time, "time", return_value=now + offset):
+                    server.note_report_rates(sid, {"alice": [up, down]})
+            report("a", -30, 500, 200)
+            report("b", -30, 100, 40)
+            report("a", -20, 200, 400)
+            report("b", -20, 50, 20)  # 同秒只保留最终汇总
+            report("a", -19, 40, 10)  # 短间隔先累计
+            report("a", -10, 60, 90)
+            for _ in range(2):
+                snapshot = server.current_rates(include_history=True)
+                self.assertEqual(snapshot["history"], [
+                    {"rate_up": 25, "rate_down": 42, "sampled_at": (now - 20) * 1000},
+                    {"rate_up": 15, "rate_down": 12, "sampled_at": (now - 10) * 1000},
+                ])
+                self.assertEqual(snapshot["total"], snapshot["history"][-1])
+            with patch.object(server.time, "time", return_value=now + 91):
+                stale = server.current_rates(include_history=True)
+                self.assertEqual(stale["history"], [])
+                self.assertEqual(stale["total"]["sampled_at"], 0)
+                self.assertEqual(stale["last_sample_at"], (now - 10) * 1000)
+            report("a", 92, 500000, 600000)  # 断流后只建基线，不将补报绘为尖峰
+            report("a", 102, 0, 0)
+            with patch.object(server.time, "time", return_value=now + 102):
+                snapshot = server.current_rates(include_history=True)
+                self.assertEqual(snapshot["history"], [
+                    {"rate_up": 0, "rate_down": 0, "sampled_at": (now + 102) * 1000}])
 
 
 real_open = open

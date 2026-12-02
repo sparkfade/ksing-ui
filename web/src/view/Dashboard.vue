@@ -22,7 +22,7 @@
         <span class="status-item"><b>{{ st.counts.servers_online }}</b> / {{ st.counts.servers }} 节点在线</span>
         <span class="status-item">{{ st.counts.users }} 用户 · {{ st.counts.rules }} 规则</span>
         <span class="spacer"></span>
-        <span class="status-item muted">每 2 秒采样 · {{ lastUpdatedText }}</span>
+        <span class="status-item muted">吞吐每 2 秒刷新 · {{ lastUpdatedText }}</span>
       </div>
 
       <div class="vitals">
@@ -91,78 +91,17 @@
             <span>实时总速率</span>
           </div>
           <div class="vital-value">
-            {{ totalRateParts.value }}<span class="vital-unit">{{ totalRateParts.unit }}/s</span>
+            {{ totalRateParts?.value ?? '—' }}<span v-if="totalRateParts" class="vital-unit">{{ totalRateParts.unit }}/s</span>
           </div>
           <div class="vital-foot split">
-            <span class="up"><i>↑</i> {{ fmtRate(rates?.total.rate_up) }}</span>
-            <span class="down"><i>↓</i> {{ fmtRate(rates?.total.rate_down) }}</span>
+            <span class="up"><i>↑</i> {{ fmtRate(liveRates?.total.rate_up) }}</span>
+            <span class="down"><i>↓</i> {{ fmtRate(liveRates?.total.rate_down) }}</span>
           </div>
         </article>
       </div>
 
       <div class="dash-grid top-grid">
-        <section class="card throughput-card">
-          <div class="wide-head">
-            <div>
-              <div class="section-kicker">实时吞吐</div>
-              <div class="wide-sub">近 60 秒采样趋势 · 峰值 {{ fmtRate(trendPeak) }}</div>
-            </div>
-            <div class="wide-legend">
-              <span class="legend-item up">
-                <i class="legend-line" aria-hidden="true"></i>
-                上行
-                <b>{{ fmtRate(rates?.total.rate_up) }}</b>
-              </span>
-              <span class="legend-item down">
-                <i class="legend-line" aria-hidden="true"></i>
-                下行
-                <b>{{ fmtRate(rates?.total.rate_down) }}</b>
-              </span>
-            </div>
-          </div>
-
-          <div class="chart-box">
-            <svg
-              class="trend-chart"
-              :viewBox="`0 0 ${CHART_W} ${CHART_H}`"
-              preserveAspectRatio="none"
-              role="img"
-              aria-label="最近一分钟上行和下行速率趋势"
-            >
-              <defs>
-                <linearGradient id="up-fill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="var(--c-green)" stop-opacity="0.28" />
-                  <stop offset="100%" stop-color="var(--c-green)" stop-opacity="0" />
-                </linearGradient>
-                <linearGradient id="down-fill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="var(--c-primary)" stop-opacity="0.2" />
-                  <stop offset="100%" stop-color="var(--c-primary)" stop-opacity="0" />
-                </linearGradient>
-              </defs>
-              <line v-for="y in [0, 60, 120, 180]" :key="y" x1="0" :y1="y" :x2="CHART_W" :y2="y" class="grid-line" />
-              <path :d="downSeries.area" fill="url(#down-fill)" />
-              <path :d="upSeries.area" fill="url(#up-fill)" />
-              <path :d="downSeries.line" class="series-line down-line" />
-              <path :d="upSeries.line" class="series-line up-line" />
-            </svg>
-            <div v-if="trendHistory.length < 2" class="chart-empty">正在采集速率样本…</div>
-          </div>
-
-          <div class="wide-foot">
-            <div>
-              <span>累计上行</span>
-              <b class="up">{{ fmtBytes(totalUp) }}</b>
-            </div>
-            <div>
-              <span>累计下行</span>
-              <b class="down">{{ fmtBytes(totalDown) }}</b>
-            </div>
-            <div>
-              <span>当前合计</span>
-              <b>{{ fmtBytes((rates?.total.rate_up || 0) + (rates?.total.rate_down || 0)) }}/s</b>
-            </div>
-          </div>
-        </section>
+        <ThroughputChart :snapshot="snapshot" :failed="rateFailed" :paused="paused" />
 
         <section class="card system-card">
           <div class="section-head">
@@ -298,21 +237,11 @@ import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Empty from '@/component/ui/Empty.vue'
 import Spinner from '@/component/ui/Spinner.vue'
+import ThroughputChart from '@/component/widget/ThroughputChart.vue'
 import { get } from '@/util/request'
 import { toast } from '@/util/toast'
 import { fmtBytes, fmtBytesParts } from '@/util/format'
-import type { RateStat, ServerItem, StatusData, SystemInfo, TrafficData } from '@/types'
-
-interface TrendPoint {
-  up: number
-  down: number
-  at: number
-}
-
-interface ChartSeries {
-  line: string
-  area: string
-}
+import type { RateStat, ServerItem, StatusData, SystemInfo, ThroughputSnapshot, TrafficData } from '@/types'
 
 const router = useRouter()
 const st = ref<StatusData>()
@@ -320,33 +249,23 @@ const servers = ref<ServerItem[]>([])
 const traffic = ref<TrafficData>({ users: {}, servers: {} })
 const sys = ref<SystemInfo>()
 const loading = ref(false)
-const trendHistory = ref<TrendPoint[]>([])
+const snapshot = ref<ThroughputSnapshot>()
+const rateFailed = ref(false)
+const paused = ref(false)
 const lastUpdated = ref(0)
 let fastTimer: ReturnType<typeof setInterval> | undefined
 let slowTimer: ReturnType<typeof setInterval> | undefined
 
-const CHART_W = 720
-const CHART_H = 180
-const TREND_SAMPLES = 30
-
-const rates = computed(() => traffic.value.rates)
+const liveRates = computed(() => !paused.value && !rateFailed.value && snapshot.value?.total.sampled_at ? snapshot.value : undefined)
 const totalUp = computed(() => Object.values(traffic.value.servers).reduce((a, t) => a + (t?.up || 0), 0))
 const totalDown = computed(() => Object.values(traffic.value.servers).reduce((a, t) => a + (t?.down || 0), 0))
 const totalParts = computed(() => fmtBytesParts(totalUp.value + totalDown.value))
-const totalRateParts = computed(() => fmtBytesParts(
-  (rates.value?.total.rate_up || 0) + (rates.value?.total.rate_down || 0),
-))
-const trendPeak = computed(() => Math.max(
-  0,
-  ...trendHistory.value.flatMap((p) => [p.up, p.down]),
-))
+const totalRateParts = computed(() => liveRates.value
+  ? fmtBytesParts(liveRates.value.total.rate_up + liveRates.value.total.rate_down) : undefined)
 const lastUpdatedText = computed(() => {
   if (!lastUpdated.value) return '等待采样'
   return `更新于 ${new Date(lastUpdated.value).toLocaleTimeString('zh-CN', { hour12: false })}`
 })
-
-const downSeries = computed<ChartSeries>(() => buildSeries('down'))
-const upSeries = computed<ChartSeries>(() => buildSeries('up'))
 
 const userRank = computed(() => {
   const arr = Object.entries(traffic.value.users)
@@ -363,35 +282,13 @@ const userRank = computed(() => {
   return arr.map((x) => ({ ...x, pct: Math.max(3, Math.round((x.total / max) * 100)) }))
 })
 
-function buildSeries(key: 'up' | 'down'): ChartSeries {
-  const data = trendHistory.value
-  if (data.length < 2) return { line: '', area: '' }
-  const max = Math.max(1, trendPeak.value)
-  const x = (i: number) => (i / (data.length - 1)) * CHART_W
-  const y = (value: number) => CHART_H - 4 - (Math.max(0, value) / max) * (CHART_H - 14)
-  const points = data.map((p, i) => `${x(i).toFixed(2)} ${y(p[key]).toFixed(2)}`)
-  const line = `M ${points[0]} L ${points.slice(1).join(' L ')}`
-  const area = `M 0 ${CHART_H} L ${points.join(' L ')} L ${CHART_W} ${CHART_H} Z`
-  return { line, area }
-}
-
-function recordTraffic(tf: TrafficData) {
-  traffic.value = tf
-  const up = Math.max(0, Number(tf.rates?.total.rate_up) || 0)
-  const down = Math.max(0, Number(tf.rates?.total.rate_down) || 0)
-  trendHistory.value = [
-    ...trendHistory.value.slice(-(TREND_SAMPLES - 1)),
-    { up, down, at: Date.now() },
-  ]
-  lastUpdated.value = Date.now()
-}
-
 function fmtRate(n?: number): string {
-  return `${fmtBytes(n)}/s`
+  return n === undefined ? '—' : `${fmtBytes(n)}/s`
 }
 
 function rateOf(sid: string): RateStat | undefined {
-  return traffic.value.rates?.servers?.[sid]
+  const rate = liveRates.value?.servers[sid]
+  return rate?.sampled_at ? rate : undefined
 }
 
 function srvAddr(s: ServerItem): string {
@@ -420,61 +317,69 @@ function nodeShare(s: ServerItem): number {
   return Math.max(1, Math.min(100, Math.round((used / total) * 100)))
 }
 
-async function loadAll() {
-  loading.value = true
+let controller: AbortController | undefined
+let overviewBusy = false
+async function pollOverview(manual = false) {
+  const signal = controller?.signal
+  if (!signal || overviewBusy) return
+  overviewBusy = true
+  loading.value = manual || !st.value
   try {
-    const [status, serverList, trafficData, systemInfo] = await Promise.all([
-      get<StatusData>('/api/status'),
-      get<ServerItem[]>('/api/servers'),
-      get<TrafficData>('/api/traffic'),
-      get<SystemInfo>('/api/system'),
+    const [status, serverList, trafficData] = await Promise.all([
+      get<StatusData>('/api/status', signal),
+      get<ServerItem[]>('/api/servers', signal),
+      get<TrafficData>('/api/traffic', signal),
     ])
+    if (signal.aborted) return
     st.value = status
     servers.value = serverList
-    sys.value = systemInfo
-    recordTraffic(trafficData)
+    traffic.value = trafficData
+    lastUpdated.value = Date.now()
   } catch (e) {
-    toast((e as Error).message, 'error')
+    if (!signal.aborted && (manual || !st.value)) toast((e as Error).message, 'error')
   } finally {
-    loading.value = false
+    if (!signal.aborted) { loading.value = false; overviewBusy = false }
   }
 }
 
-let fastBusy = false
-async function pollFast() {
-  if (document.hidden || fastBusy) return
-  fastBusy = true
+let ratesBusy = false
+async function pollRates() {
+  const signal = controller?.signal
+  if (!signal || ratesBusy) return
+  ratesBusy = true
+  const request = new AbortController()
+  const cancel = () => request.abort()
+  signal.addEventListener('abort', cancel, { once: true })
+  const timeout = setTimeout(cancel, 6500)
   try {
-    const [trafficData, systemInfo] = await Promise.all([
-      get<TrafficData>('/api/traffic'),
-      get<SystemInfo>('/api/system'),
-    ])
-    sys.value = systemInfo
-    recordTraffic(trafficData)
+    const latest = await get<ThroughputSnapshot>('/api/traffic/rates', request.signal)
+    if (!signal.aborted) { snapshot.value = latest; rateFailed.value = false }
   } catch {
-    /* 轮询失败静默，401 已由 request 处理 */
+    if (!signal.aborted) rateFailed.value = true
   } finally {
-    fastBusy = false
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', cancel)
+    if (!signal.aborted) ratesBusy = false
   }
 }
 
-let slowBusy = false
-async function pollSlow() {
-  if (document.hidden || slowBusy) return
-  slowBusy = true
+let systemBusy = false
+async function pollSystem() {
+  const signal = controller?.signal
+  if (!signal || systemBusy) return
+  systemBusy = true
   try {
-    const [status, serverList] = await Promise.all([
-      get<StatusData>('/api/status'),
-      get<ServerItem[]>('/api/servers'),
-    ])
-    st.value = status
-    servers.value = serverList
+    const info = await get<SystemInfo>('/api/system', signal)
+    if (!signal.aborted) sys.value = info
   } catch {
-    /* 同上 */
+    /* 保留上次主机状态，不阻塞吞吐采样 */
   } finally {
-    slowBusy = false
+    if (!signal.aborted) systemBusy = false
   }
 }
+
+function pollFast() { void pollRates(); void pollSystem() }
+function loadAll() { pollFast(); void pollOverview(true) }
 
 function clampPct(n: number): number {
   return Math.min(100, Math.max(0, n || 0))
@@ -496,15 +401,36 @@ function fmtUptime(sec: number): string {
   return `${m} 分钟`
 }
 
-onMounted(() => {
-  loadAll()
-  fastTimer = setInterval(pollFast, 2000)
-  slowTimer = setInterval(pollSlow, 20000)
-})
-
-onUnmounted(() => {
+function stopPolling() {
+  paused.value = true
+  controller?.abort()
+  controller = undefined
   clearInterval(fastTimer)
   clearInterval(slowTimer)
+  overviewBusy = ratesBusy = systemBusy = false
+}
+function syncVisibility() {
+  if (document.hidden) { stopPolling(); return }
+  if (controller) return
+  controller = new AbortController()
+  paused.value = false
+  rateFailed.value = false
+  snapshot.value = undefined
+  loadAll()
+  fastTimer = setInterval(pollFast, 2000)
+  slowTimer = setInterval(() => void pollOverview(), 20_000)
+}
+onMounted(() => {
+  syncVisibility()
+  document.addEventListener('visibilitychange', syncVisibility)
+  window.addEventListener('pagehide', stopPolling)
+  window.addEventListener('pageshow', syncVisibility)
+})
+onUnmounted(() => {
+  stopPolling()
+  document.removeEventListener('visibilitychange', syncVisibility)
+  window.removeEventListener('pagehide', stopPolling)
+  window.removeEventListener('pageshow', syncVisibility)
 })
 </script>
 
@@ -695,11 +621,6 @@ onUnmounted(() => {
   margin-bottom: var(--dash-gap);
 }
 
-.throughput-card {
-  padding-bottom: 0;
-}
-
-.wide-head,
 .section-head {
   display: flex;
   align-items: flex-start;
@@ -712,107 +633,6 @@ onUnmounted(() => {
   margin-top: 4px;
   color: var(--c-text-faint);
   font-size: 12px;
-}
-
-.wide-legend {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  flex-wrap: wrap;
-}
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--c-text-dim);
-  font-size: 11.5px;
-}
-
-.legend-item b {
-  color: var(--c-text);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-
-.legend-line {
-  width: 14px;
-  height: 2px;
-  border-radius: 2px;
-  background: currentColor;
-}
-
-.chart-box {
-  position: relative;
-  height: 190px;
-  margin: 12px -6px 0;
-}
-
-.trend-chart {
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-
-.grid-line {
-  stroke: var(--c-border);
-  stroke-width: 1;
-  stroke-dasharray: 2 5;
-  vector-effect: non-scaling-stroke;
-}
-
-.series-line {
-  fill: none;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  vector-effect: non-scaling-stroke;
-}
-
-.up-line {
-  stroke: var(--c-green);
-}
-
-.down-line {
-  stroke: var(--c-primary);
-}
-
-.chart-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--c-text-faint);
-  font-size: 12px;
-}
-
-.wide-foot {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin: 8px 0 0;
-  padding: 14px 0 16px;
-  border-top: 1px solid var(--c-border);
-}
-
-.wide-foot > div {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.wide-foot span {
-  color: var(--c-text-faint);
-  font-size: 10.5px;
-  letter-spacing: 0.05em;
-}
-
-.wide-foot b {
-  font-size: 16px;
-  font-variant-numeric: tabular-nums;
 }
 
 .system-card {
@@ -1069,14 +889,6 @@ onUnmounted(() => {
 
   .statusbar {
     border-radius: var(--r-md);
-  }
-
-  .chart-box {
-    height: 145px;
-  }
-
-  .wide-foot {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .node-metrics {
