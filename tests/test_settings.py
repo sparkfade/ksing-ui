@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import sbtool
@@ -28,6 +29,7 @@ class SettingsHTTPTests(unittest.TestCase):
         patch.object(server, "BASE", tmp.name).start()
         patch.object(server, "_BUNDLE_CACHE", {}).start()
         patch.object(server, "_KEY_CACHE", {"at": 0.0, "key": None}).start()
+        patch.object(server, "LOGIN_FAILS", {}).start()
         paths = sbtool.paths(self.base)
         sbtool.save_json(paths["settings"], {
             "admin_pass_hash": sbtool.hash_password("a-strong-test-password"),
@@ -265,6 +267,72 @@ class SettingsHTTPTests(unittest.TestCase):
         sbtool.save_users(self.base, {"alice": self.user_record()})
         self.assertEqual(self.request("GET", "/api/me", token=self.user)[0], 401)
 
+    def login_with(self, identifier, password="test-user-password"):
+        status, _, body = self.request("POST", "/api/login", body={"username": identifier, "password": password})
+        return status, json.loads(body)
+
+    def test_admin_optional_email_is_an_alias_not_an_identity(self):
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={
+            "name": "Bob", "email": " Bob+docs@Example.COM ", "panel_password": "bob-test-password",
+        })[0], 200)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "no_email"})[0], 200)
+        users = {u["name"]: u for u in json.loads(self.request("GET", "/api/users", token=self.admin)[2])}
+        self.assertEqual(users["no_email"]["email"], "")
+        self.assertEqual(users["alice"]["email"], "")  # existing user with no stored email
+        self.assertEqual(users["Bob"]["email"], "bob+docs@example.com")
+        for identifier in ("Bob", " BOB+docs@EXAMPLE.COM "):
+            status, login = self.login_with(identifier, "bob-test-password")
+            self.assertEqual((status, login["name"], login["role"]), (200, "Bob", "user"))
+            self.assertEqual(self.request("GET", "/api/me", token=login["token"])[0], 200)
+            profile = json.loads(self.request("GET", "/api/me", token=login["token"])[2])
+            self.assertEqual(profile["sub_url"], users["Bob"]["sub_url"])
+            self.assertEqual(profile["email"], users["Bob"]["email"])
+            self.assertEqual(self.request("GET", "/api/users", token=login["token"])[0], 403)
+
+    def test_user_binds_replaces_and_clears_own_email(self):
+        path = "/api/me/email"
+        self.assertEqual(self.request("PUT", path, body={"email": "alice@example.com"})[0], 401)
+        for value in ("missing-at", "a..b@example.com", "x@-bad.test", "x@example.com\n", 123, None):
+            self.assertEqual(self.request("PUT", path, token=self.user, body={"email": value})[0], 400)
+        self.assertEqual(self.request("PUT", path, token=self.user, body={"email": "ALICE@example.com"})[0], 200)
+        self.assertEqual(self.login_with("alice@example.com")[0], 200)
+        for url in ("", "?type=singbox", "?type=clash", "?format=raw"):
+            self.assertNotIn("alice@example.com", self.request("GET", self.sub + url)[2])
+        self.assertNotIn("alice@example.com", self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])
+        self.assertEqual(self.request("PUT", path, token=self.user, body={"email": "new@example.com"})[0], 200)
+        self.assertEqual(self.login_with("alice@example.com")[0], 401)
+        self.assertEqual(self.login_with("new@example.com")[0], 200)
+        self.assertEqual(self.request("PUT", path, token=self.user, body={})[0], 400)
+        self.assertEqual(self.request("PUT", path, token=self.user, body={"email": ""})[0], 200)
+        self.assertEqual(self.login_with("new@example.com")[0], 401)
+        self.assertEqual(self.login_with("alice")[0], 200)
+        self.assertEqual(sbtool.load_users(self.base)["alice"]["token"], self.SUB_TOKEN)
+
+    def test_email_login_requires_enabled_account_and_panel_password(self):
+        path = "/api/users/alice"
+        email = "alias@example.com"
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"email": email})[0], 200)
+        unknown = self.login_with("unknown@example.com")
+        self.assertEqual(unknown[0], 401)
+        self.assertEqual(self.login_with(email, "test-proxy-password"), unknown)
+        self.assertEqual(self.request("POST", "/api/login", body={"username": email, "code": "123456"})[0], 401)
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"enable": False})[0], 200)
+        self.assertEqual(self.login_with(email), unknown)
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"enable": True, "panel_password": ""})[0], 200)
+        self.assertEqual(self.login_with(email), unknown)
+
+    def test_email_unique_across_admin_and_user_writes(self):
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "bob"})[0], 200)
+        email = "shared@example.com"
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(self.request, "PUT", path, token=token, body={"email": value})
+                       for path, token, value in (("/api/users/bob", self.admin, email.upper()),
+                                                  ("/api/me/email", self.user, email))]
+        self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
+        bound = [u for u in sbtool.load_users(self.base).values() if u["email"] == email]
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "other", "email": email})[0], 409)
+        self.assertNotIn("other", sbtool.load_users(self.base))
     def test_old_admin_token_disallowed_after_credential_change(self):
         status, _, body = self.request("POST", "/api/settings/admin", token=self.admin,
                                        body={"old_password": "a-strong-test-password", "new_username": "new-admin"})

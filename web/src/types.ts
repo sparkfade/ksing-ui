@@ -24,6 +24,7 @@ export interface SubUrls {
 
 export interface UserInfo {
   name: string
+  email: string
   enable: boolean
   password: string
   token: string

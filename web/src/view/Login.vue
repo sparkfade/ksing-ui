@@ -14,7 +14,8 @@
       <Spinner v-if="loading" :size="18" text="连接服务器…" />
 
       <form v-else @submit.prevent="submit" class="form">
-        <Input v-model="username" label="用户名" placeholder="请输入用户名" />
+        <Input v-model="username" :label="setup ? '用户名' : '用户名或邮箱'"
+          :placeholder="setup ? '请输入用户名' : '请输入用户名或绑定的邮箱'" />
         <Input v-model="password" label="密码" type="password" placeholder="请输入密码" />
         <Input
           v-if="setup"
@@ -76,7 +77,7 @@ onMounted(async () => {
 async function submit() {
   error.value = ''
   if (!username.value || !password.value) {
-    error.value = '请输入用户名和密码'
+    error.value = setup.value ? '请输入用户名和密码' : '请输入用户名或邮箱，以及面板密码'
     return
   }
   if (setup.value && password.value !== confirmPwd.value) {

@@ -17,7 +17,7 @@
       <Button small @click="doLogout">退出登录</Button>
     </header>
 
-    <main class="umain" :inert="announcementVisible">
+    <main class="umain" :class="{ dashboard: route.path === '/my' }" :inert="announcementVisible">
       <router-view />
     </main>
     <AnnouncementPopup v-model:visible="announcementVisible" />
@@ -26,13 +26,14 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import Button from '@/component/ui/Button.vue'
 import AnnouncementPopup from '@/component/widget/AnnouncementPopup.vue'
 import ThemeToggle from '@/component/widget/ThemeToggle.vue'
 import { auth, logout } from '@/util/auth'
 
 const router = useRouter()
+const route = useRoute()
 const announcementVisible = ref(false)
 
 function doLogout() {
@@ -91,6 +92,8 @@ function doLogout() {
   margin: 0 auto;
   padding: 24px 18px 56px;
 }
+
+.umain.dashboard { max-width: 1160px; }
 
 @media (max-width: 767px) {
   .topbar {

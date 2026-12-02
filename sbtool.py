@@ -790,6 +790,42 @@ def verify_password(pw, stored):
     except Exception:
         return False
 
+class EmailInUse(ValueError):
+    pass
+
+
+def normalize_user_email(value):
+    """邮箱是可选、大小写不敏感的登录别名；不改变用户名或投递商特有的点、加号。"""
+    if not isinstance(value, str):
+        raise ValueError("邮箱必须为文本，留空可解除绑定")
+    email = value.strip(" \t")
+    if not email:
+        return ""
+    if not email.isascii() or len(email) > 254 or email.count("@") != 1:
+        raise ValueError("邮箱格式不正确")
+    local, domain = email.split("@")
+    if len(local) > 64 or not re.fullmatch(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+", local) \
+            or local.startswith(".") or local.endswith(".") or ".." in local:
+        raise ValueError("邮箱格式不正确")
+    labels = domain.split(".")
+    if len(labels) < 2 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                  for label in labels):
+        raise ValueError("邮箱格式不正确")
+    return email.lower()
+
+
+def email_owners(users, email):
+    """调用方传入已规范化的非空邮箱。"""
+    return [name for name, u in users.items() if u.get("email") and u["email"].lower() == email]
+
+
+def validate_user_email(users, name, value):
+    email = normalize_user_email(value)
+    if email and any(owner != name for owner in email_owners(users, email)):
+        raise EmailInUse("该邮箱已被其他账号绑定")
+    return email
+
+
 def load_users(base):
     """读取 users.json 并归一化为 {name: {password, enable, token, panel_password_hash, note, created_at}};
     兼容旧格式 {name: "密码字符串"}"""
@@ -805,6 +841,7 @@ def load_users(base):
         u.setdefault("enable", True)
         u.setdefault("token", gen_token())
         u.setdefault("panel_password_hash", "")
+        u.setdefault("email", "")
         u.setdefault("note", "")
         u.setdefault("created_at", 0)
         u.setdefault("sv", 0)  # 会话版本: 密码变更/禁用后递增使旧令牌失效
@@ -820,6 +857,12 @@ def save_users(base, users):
 def cmd_user(args):
     base = data_dir(args)
     users = load_users(base)
+    email = None
+    if getattr(args, "email", None) is not None:
+        try:
+            email = validate_user_email(users, args.name, args.email)
+        except ValueError as e:
+            die(str(e))
     if args.user_cmd == "add":
         if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", args.name):
             die("用户名仅限字母/数字/_/-, 1-32 位")
@@ -829,6 +872,7 @@ def cmd_user(args):
         users[args.name] = {
             "password": pw, "enable": True, "token": gen_token(),
             "panel_password_hash": hash_password(args.panel_password) if args.panel_password else "",
+            "email": email or "",
             "note": args.note or "", "created_at": int(time.time()),
         }
         save_users(base, users)
@@ -843,6 +887,8 @@ def cmd_user(args):
         if args.name not in users:
             die("用户 %s 不存在" % args.name)
         u = users[args.name]
+        if email is not None:
+            u["email"] = email
         if args.password:
             u["password"] = args.password
             print("已重置 %s 的 AnyTLS 密码" % args.name)
@@ -2381,6 +2427,7 @@ def main():
     pa.add_argument("name")
     pa.add_argument("password", nargs="?", help="省略则自动生成")
     pa.add_argument("--panel-password", help="面板登录密码 (不设则无法登录面板)")
+    pa.add_argument("--email", help="可选的面板登录邮箱")
     pa.add_argument("--note", help="备注")
     pa = us.add_parser("del")
     pa.add_argument("name")
@@ -2388,6 +2435,7 @@ def main():
     pa.add_argument("name")
     pa.add_argument("--password", help="重置 AnyTLS 密码")
     pa.add_argument("--panel-password", help="重置面板登录密码")
+    pa.add_argument("--email", help="更换面板登录邮箱，空字符串解绑")
     pa.add_argument("--refresh-token", action="store_true", help="刷新订阅 token (旧订阅链接失效)")
     pa.add_argument("--enable", choices=["on", "off"], help="启用/禁用 (禁用后无法连接)")
     pa.add_argument("--note", help="备注")

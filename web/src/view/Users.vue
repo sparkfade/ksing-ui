@@ -30,6 +30,7 @@
             <tr v-for="u in users" :key="u.name">
               <td>
                 <Badge>{{ u.name }}</Badge>
+                <div v-if="u.email" class="muted meta-line note-clip" :title="u.email">{{ u.email }}</div>
                 <div v-if="u.note" class="faint meta-line note-clip" :title="u.note">{{ u.note }}</div>
               </td>
               <td><Badge :color="userStatus(u).color">{{ userStatus(u).text }}</Badge></td>
@@ -70,6 +71,8 @@
     <Drawer v-model:visible="addVisible" title="添加用户">
       <div class="form-grid">
         <Input v-model="addForm.name" label="用户名" hint="字母/数字/_/-, 1-32 位" placeholder="用户名" />
+        <Input v-model="addForm.email" label="登录邮箱（选填）" type="email"
+          hint="设置面板密码后，也可用此邮箱登录" placeholder="user@example.com" />
         <Input v-model="addForm.password" label="AnyTLS 密码" hint="留空自动生成" placeholder="可留空" />
         <Input v-model="addForm.panel_password" label="面板登录密码" hint="留空则不能登录面板" placeholder="可留空" />
         <Input v-model="addForm.note" label="备注" placeholder="可留空" />
@@ -171,6 +174,8 @@
     <Drawer v-model:visible="editVisible" :title="`编辑用户: ${current?.name ?? ''}`">
       <template v-if="current">
         <div class="form-grid">
+          <Input v-model="editForm.email" label="登录邮箱" type="email"
+            hint="留空解绑，用户名不变" placeholder="user@example.com" />
           <Input v-model="editForm.note" label="备注" placeholder="备注信息" />
           <Input v-model.number="editForm.traffic_limit_gb" label="流量限制 (GB)" hint="0 = 不限" type="number" placeholder="0" />
           <Input v-model="editForm.expire_local" label="到期时间" hint="留空 = 不过期" type="datetime-local" />
@@ -252,6 +257,7 @@ const nodeTags = ref<string[]>([])
 const addVisible = ref(false)
 const addForm = reactive({
   name: '',
+  email: '',
   password: '',
   panel_password: '',
   note: '',
@@ -320,6 +326,7 @@ const panelModeOptions = [
   { label: '清除登录权限', value: 'clear' },
 ]
 const editForm = reactive({
+  email: '',
   note: '',
   traffic_limit_gb: 0,
   expire_local: '',
@@ -425,7 +432,7 @@ async function toggleEnable(u: UserInfo, enable: boolean) {
 }
 
 function openAdd() {
-  Object.assign(addForm, { name: '', password: '', panel_password: '', note: '', traffic_limit_gb: 0, expire_local: '', reset_day: 0 })
+  Object.assign(addForm, { name: '', email: '', password: '', panel_password: '', note: '', traffic_limit_gb: 0, expire_local: '', reset_day: 0 })
   addVisible.value = true
 }
 
@@ -437,6 +444,7 @@ async function addUser() {
   saving.value = true
   try {
     const body: Record<string, unknown> = { name: addForm.name.trim() }
+    if (addForm.email.trim()) body.email = addForm.email.trim()
     if (addForm.password) body.password = addForm.password
     if (addForm.panel_password) body.panel_password = addForm.panel_password
     if (addForm.note) body.note = addForm.note
@@ -529,6 +537,7 @@ async function delFinal() {
 function openEdit(u: UserInfo) {
   current.value = u
   Object.assign(editForm, {
+    email: u.email || '',
     note: u.note,
     traffic_limit_gb: u.traffic_limit ? +(u.traffic_limit / 1073741824).toFixed(2) : 0,
     expire_local: u.expire_at ? tsToLocalInput(u.expire_at) : '',
@@ -552,6 +561,7 @@ async function saveEdit() {
   const u = current.value
   if (!u) return
   const body: Record<string, unknown> = { note: editForm.note }
+  if (editForm.email.trim() !== (u.email || '')) body.email = editForm.email.trim()
   Object.assign(body, quotaFields(editForm.traffic_limit_gb, editForm.expire_local, editForm.reset_day))
   if (editForm.resetPassword) body.password = editForm.password || genPassword()
   if (editForm.panelMode === 'set') {

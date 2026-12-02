@@ -583,6 +583,7 @@ def user_view(name, u, s, req_host="", scheme="http"):
     return {
         "name": name,
         "enable": bool(u.get("enable", True)),
+        "email": u.get("email", ""),
         "active": active,
         "password": u["password"],
         "token": u["token"],
@@ -638,7 +639,8 @@ def h_setup(ctx):
 
 def h_login(ctx):
     rate_limit_check(ctx.client_ip)
-    username = (ctx.body.get("username") or "").strip()
+    identifier = ctx.body.get("username", "")
+    username = identifier.strip() if isinstance(identifier, str) else ""
     password = ctx.body.get("password") or ""
     s = sbtool.get_settings(BASE)
     if not s.get("admin_pass_hash"):
@@ -650,8 +652,16 @@ def h_login(ctx):
                          "role": "admin", "name": username}
         rate_limit_fail(ctx.client_ip)
         time.sleep(0.5)
-        raise ApiError("用户名或密码错误", 401)
+        raise ApiError("账号或密码错误", 401)
     users = sbtool.load_users(BASE)
+    if "@" in username:
+        try:
+            email = sbtool.normalize_user_email(username)
+        except ValueError:
+            email = ""
+        owners = sbtool.email_owners(users, email) if email else []
+        # 始终用稳定的用户名签发会话；如存储数据含重复别名则拒绝邮箱登录。
+        username = owners[0] if len(owners) == 1 else None
     u = users.get(username)
     if u and u.get("panel_password_hash") and u.get("enable", True):
         if sbtool.verify_password(password, u["panel_password_hash"]):
@@ -660,7 +670,7 @@ def h_login(ctx):
                          "role": "user", "name": username}
     rate_limit_fail(ctx.client_ip)
     time.sleep(0.5)
-    raise ApiError("用户名或密码错误", 401)
+    raise ApiError("账号或密码错误", 401)
 
 
 def h_status(ctx):
@@ -1000,6 +1010,15 @@ def h_nodes_import(ctx):
 
 # ---- users
 
+def checked_user_email(users, name, value):
+    try:
+        return sbtool.validate_user_email(users, name, value)
+    except sbtool.EmailInUse as e:
+        raise ApiError(str(e), 409) from e
+    except ValueError as e:
+        raise ApiError(str(e)) from e
+
+
 def h_users_list(ctx):
     s = sbtool.get_settings(BASE)
     users = sbtool.load_users(BASE)
@@ -1028,6 +1047,7 @@ def h_users_add(ctx):
             raise ApiError("用户已存在")
         users[name] = {
             "password": pw,
+            "email": checked_user_email(users, name, b.get("email", "")),
             "enable": True,
             "token": sbtool.gen_token(),
             "panel_password_hash": sbtool.hash_password(b["panel_password"]) if b.get("panel_password") else "",
@@ -1053,6 +1073,8 @@ def _users_update_locked(name, b):
     if name not in users:
         raise ApiError("用户不存在", 404)
     u = users[name]
+    if "email" in b:
+        u["email"] = checked_user_email(users, name, b["email"])
     if "enable" in b:
         new_enable = bool(b["enable"])
         if new_enable != u.get("enable", True):
@@ -2345,6 +2367,18 @@ def h_me_password(ctx):
         return _me_password_locked(name, ctx.body)
 
 
+def h_me_email(ctx):
+    with PROC_LOCK:
+        check_session(ctx.user, "user")
+        users = sbtool.load_users(BASE)
+        name = ctx.user["name"]
+        email = checked_user_email(users, name, ctx.body.get("email"))
+        if users[name].get("email", "") != email:
+            users[name]["email"] = email
+            sbtool.save_users(BASE, users)
+    return 200, {"email": email}
+
+
 def _me_password_locked(name, b):
     users = sbtool.load_users(BASE)
     u = users.get(name)
@@ -2571,6 +2605,7 @@ ROUTES = [
     ("PUT", r"/api/content/docs/([0-9a-f]{32})", h_docs_update, "admin"),
     ("DELETE", r"/api/content/docs/([0-9a-f]{32})", h_docs_delete, "admin"),
     ("GET", r"/api/me", h_me, "user"),
+    ("PUT", r"/api/me/email", h_me_email, "user"),
     ("POST", r"/api/me/password", h_me_password, "user"),
     ("POST", r"/api/me/refresh_token", h_me_refresh_token, "user"),
     ("GET", r"/api/me/announcement", h_me_announcement, "user"),
