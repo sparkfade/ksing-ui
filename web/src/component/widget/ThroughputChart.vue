@@ -14,14 +14,19 @@
       @pointermove="pointer" @pointerdown="pointer" @pointerleave="leave" @blur="selectedAt = null" @keydown="keyboard">
       <svg viewBox="0 0 720 160" preserveAspectRatio="none" aria-hidden="true">
         <defs>
-          <linearGradient id="throughput-fill" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id="throughput-down-fill" x1="0%" y1="0%" x2="0%" y2="100%">
             <stop offset="0%" stop-color="var(--c-primary)" stop-opacity=".24" />
             <stop offset="100%" stop-color="var(--c-primary)" stop-opacity="0" />
+          </linearGradient>
+          <linearGradient id="throughput-up-fill" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="var(--c-green)" stop-opacity=".24" />
+            <stop offset="100%" stop-color="var(--c-green)" stop-opacity="0" />
           </linearGradient>
         </defs>
         <line v-for="level in [10, 55, 100, 150]" :key="level" x1="0" x2="720" :y1="level" :y2="level" class="grid" />
         <template v-if="points.length">
-          <path :d="fill" fill="url(#throughput-fill)" />
+          <path :d="area(downLine)" fill="url(#throughput-down-fill)" />
+          <path :d="area(upLine)" fill="url(#throughput-up-fill)" />
           <path :d="downLine" class="line down" />
           <path :d="upLine" class="line up" />
           <template v-if="selected">
@@ -93,8 +98,11 @@ function line(key: 'up' | 'down') {
 }
 const upLine = computed(() => line('up'))
 const downLine = computed(() => line('down'))
-const fill = computed(() => points.value.length ?
-  `${downLine.value} L${points.value.at(-1)!.x},150 L${points.value[0].x},150 Z` : '')
+function area(path: string) {
+  const first = points.value[0]
+  const last = points.value.at(-1)
+  return first && last && first !== last ? `${path} L${last.x},150 L${first.x},150 Z` : ''
+}
 const rate = (n?: number) => n === undefined ? '—' : `${fmtBytes(n)}/s`
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const clock = (ms: number) => timeFormat.format(ms)
