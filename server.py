@@ -25,6 +25,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -48,6 +49,7 @@ for _f in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtool  # noqa: E402
+import subscription_templates  # noqa: E402
 
 # sbtool 为 CLI 管道把 SIGPIPE 恢复成了默认处置(终止进程); 面板是服务进程,
 # 必须重新忽略: 客户端提前断开时写 socket 只应抛 BrokenPipeError (已被捕获),
@@ -87,11 +89,13 @@ def get_secret():
     s = sbtool.get_settings(BASE)
     if s.get("panel_secret"):
         return s["panel_secret"]
-    secret = b64url(os.urandom(32))
-    raw = sbtool.load_json_strict(sbtool.paths(BASE)["settings"], {})
-    raw["panel_secret"] = secret
-    sbtool.save_json(sbtool.paths(BASE)["settings"], raw)
-    return secret
+    with PROC_LOCK:
+        path = sbtool.paths(BASE)["settings"]
+        raw = sbtool.load_json_strict(path, {})
+        if not raw.get("panel_secret"):
+            raw["panel_secret"] = b64url(os.urandom(32))
+            sbtool.save_json(path, raw)
+        return raw["panel_secret"]
 
 
 def make_token(role, name, ver=""):
@@ -115,12 +119,16 @@ def parse_token(token):
         return None
 
 
-def admin_ver():
+def admin_ver(s):
     """管理员凭据版本: 用户名或密码变更后旧会话全部失效"""
-    s = sbtool.get_settings(BASE)
     h = s.get("admin_pass_hash", "")
     credential = h + "\0" + s.get("admin_user", "admin")
     return hashlib.sha256(credential.encode()).hexdigest()[:16] if h else ""
+
+
+def user_ver(u):
+    """绑定到密码哈希及会话版本；删除后同名新账号不会继承旧会话。"""
+    return hashlib.sha256(("%s\0%s" % (u.get("sv", 0), u.get("panel_password_hash", ""))).encode()).hexdigest()
 
 
 def check_session(user, role):
@@ -128,11 +136,13 @@ def check_session(user, role):
     if user.get("role") != role:
         raise ApiError("无权访问", 403)
     if role == "admin":
-        if user.get("ver") != admin_ver():
+        s = sbtool.get_settings(BASE)
+        if not s["admin_pass_hash"] or user.get("name") != s["admin_user"] or user.get("ver") != admin_ver(s):
             raise ApiError("凭据已变更, 请重新登录", 401)
     else:
         u = sbtool.load_users(BASE).get(user.get("name", ""))
-        if not u or not u.get("enable", True) or str(u.get("sv", 0)) != str(user.get("ver", "")):
+        if not u or not u.get("enable", True) or not u.get("panel_password_hash") \
+                or user_ver(u) != user.get("ver"):
             raise ApiError("账号不可用或凭据已变更, 请重新登录", 401)
 
 
@@ -294,10 +304,12 @@ def install_command(sid, token, hostport, scheme="http"):
     """一键部署命令: 脚本哈希 + CA 指纹双校验, 闭合 TOFU 引导链。
     面板与 agent 同端口; hostport 含对外端口 (反代友好)。"""
     url = "%s://%s" % (scheme, hostport)
-    return ("curl -fsSLk '%s/agent/install.sh' -o /tmp/ks-install.sh"
-            " && echo '%s  /tmp/ks-install.sh' | sha256sum -c"
-            " && bash /tmp/ks-install.sh '%s' '%s' '%s' '%s'"
-            % (url, install_script_hash(), url, sid, token, agent_cert_fingerprint()))
+    args = " ".join(shlex.quote(v) for v in (url, sid, token, agent_cert_fingerprint()))
+    return ("(tmp=$(mktemp -d) && trap 'rm -f -- \"$tmp/install.sh\"; rmdir -- \"$tmp\"' EXIT"
+            " && curl -q -fsk --max-time 60 %s -o \"$tmp/install.sh\""
+            " && (cd -- \"$tmp\" && printf '%%s  install.sh\\n' %s | sha256sum -c)"
+            " && bash \"$tmp/install.sh\" %s)"
+            % (shlex.quote(url + "/agent/install.sh"), shlex.quote(install_script_hash()), args))
 
 
 _BUNDLE_CACHE = {}  # sid -> (cache_key, bundle_hash); 输入文件 mtime 不变则复用
@@ -500,12 +512,18 @@ def split_host_port(h):
     """拆 host[:port], 支持 [v6]:port; 返回 (host, port或None)"""
     h = (h or "").strip()
     if h.startswith("["):
-        m = re.match(r"^\[[0-9a-fA-F:]+\](?::(\d+))?$", h)
-        return (h, int(m.group(1)) if m and m.group(1) else None) if m else ("", None)
-    m = re.match(r"^([A-Za-z0-9.\-]+)(?::(\d+))?$", h)
+        m = re.fullmatch(r"(\[[0-9a-fA-F:]+\])(?::([0-9]{1,5}))?", h)
+        if m:
+            try:
+                ipaddress.IPv6Address(m[1][1:-1])
+            except ValueError:
+                return "", None
+    else:
+        m = re.fullmatch(r"([A-Za-z0-9.\-]+)(?::([0-9]{1,5}))?", h)
     if not m:
         return "", None
-    return m.group(1), int(m.group(2)) if m.group(2) else None
+    port = int(m[2]) if m[2] else None
+    return (m[1], port) if port is None or 1 <= port <= 65535 else ("", None)
 
 
 def request_host_port(headers):
@@ -614,7 +632,8 @@ def h_setup(ctx):
         raw["admin_user"] = username
         raw["admin_pass_hash"] = sbtool.hash_password(password)
         sbtool.save_json(sbtool.paths(BASE)["settings"], raw)
-    return 200, {"token": make_token("admin", username, admin_ver()), "role": "admin", "name": username}
+        token = make_token("admin", username, admin_ver(raw))
+    return 200, {"token": token, "role": "admin", "name": username}
 
 
 def h_login(ctx):
@@ -627,7 +646,7 @@ def h_login(ctx):
     if username == s.get("admin_user", "admin"):
         if sbtool.verify_password(password, s["admin_pass_hash"]):
             LOGIN_FAILS.pop(ctx.client_ip, None)
-            return 200, {"token": make_token("admin", username, admin_ver()),
+            return 200, {"token": make_token("admin", username, admin_ver(s)),
                          "role": "admin", "name": username}
         rate_limit_fail(ctx.client_ip)
         time.sleep(0.5)
@@ -637,7 +656,7 @@ def h_login(ctx):
     if u and u.get("panel_password_hash") and u.get("enable", True):
         if sbtool.verify_password(password, u["panel_password_hash"]):
             LOGIN_FAILS.pop(ctx.client_ip, None)
-            return 200, {"token": make_token("user", username, str(u.get("sv", 0))),
+            return 200, {"token": make_token("user", username, user_ver(u)),
                          "role": "user", "name": username}
     rate_limit_fail(ctx.client_ip)
     time.sleep(0.5)
@@ -1332,21 +1351,51 @@ def h_ruleset_sources(ctx):
 SETTINGS_EDITABLE = ("final", "host", "sni",
                      "private_action", "auto_detect_interface", "log_level",
                      "panel_listen", "panel_port",
-                     "sub_host", "sub_port", "sub_path",
+                     "sub_host", "sub_port", "sub_path", "sub_user_agents",
+                     "node_padding_scheme", "node_tcp_keep_alive",
+                     "node_tcp_keep_alive_interval", "node_heartbeat_interval",
                      "cf_api_token", "cf_account_id", "cf_zone_id")
+
+
+def validate_sub_user_agents(value):
+    if not isinstance(value, list) or len(value) > 32:
+        raise ApiError("订阅 User-Agent 需为列表，最多 32 条")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not re.fullmatch(r"[ -~]{1,160}", item):
+            raise ApiError("每条订阅 User-Agent 需为 1–160 个可打印 ASCII 字符")
+        rule = item.strip()
+        if not rule or rule == "*" or "*" in rule[:-1]:
+            raise ApiError("订阅 User-Agent 仅支持精确匹配或末尾 * 前缀匹配，不能单独使用 *")
+        out.append(rule)
+    return out
+
+
+def sub_ua_allowed(headers, allowlist):
+    if not allowlist:
+        return True
+    values = headers.get_all("User-Agent", [])
+    if len(values) != 1 or not re.fullmatch(r"[ -~]{1,1024}", values[0]):
+        return False
+    ua = values[0].strip().lower()
+    return bool(ua) and any(
+        ua.startswith(rule[:-1].lower()) if rule.endswith("*") else ua == rule.lower()
+        for rule in allowlist
+    )
+
 
 def h_settings_get(ctx):
     s = sbtool.get_settings(BASE)
     out = {k: s.get(k) for k in SETTINGS_EDITABLE if k != "cf_api_token"}  # token 只写不回显
     out["cf_token_set"] = bool(s.get("cf_api_token"))
     out["admin_user"] = s.get("admin_user", "admin")
+    out["default_node_padding_scheme"] = sbtool.PADDING_SCHEME
     return 200, out
 
 
 def h_settings_put(ctx):
     b = ctx.body
     with PROC_LOCK:  # load-modify-save 需串行化, 防并发 PUT 丢更新 (含 cf_api_token)
-        s = sbtool.get_settings(BASE)
         raw = sbtool.load_json_strict(sbtool.paths(BASE)["settings"], {})
         old_cf_token = raw.get("cf_api_token") or ""
         old_cf_account = raw.get("cf_account_id") or ""
@@ -1379,10 +1428,23 @@ def h_settings_put(ctx):
                         raise ApiError("订阅路径不能是 api/agent")
                 if k == "sub_host":
                     v = str(v).strip().rstrip("/")
-                    if v and not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9a-fA-F:]+\](:\d{1,5})?", v):
+                    if v and not split_host_port(v)[0]:
                         raise ApiError("订阅地址仅限 域名/IP[:端口]")
-                    if v and ":" in v and not (1 <= int(v.rsplit(":", 1)[1]) <= 65535):
-                        raise ApiError("订阅地址端口非法")
+                if k == "host" and v and (not isinstance(v, str) or not split_host_port(v)[0]):
+                    raise ApiError("主机地址仅限 域名/IP[:端口]")
+                if k == "sub_user_agents":
+                    v = validate_sub_user_agents(v)
+                if k == "node_padding_scheme":
+                    try:
+                        v = sbtool.validate_padding_scheme(v)
+                    except ValueError as e:
+                        raise ApiError(str(e)) from e
+                if k in ("node_tcp_keep_alive", "node_tcp_keep_alive_interval"):
+                    if type(v) is not int or not 0 <= v <= 3600:
+                        raise ApiError("TCP 保活时间必须为 0–3600 秒的整数")
+                if k == "node_heartbeat_interval":
+                    if type(v) is not int or not 5 <= v <= 60:
+                        raise ApiError("Agent 心跳间隔必须为 5–60 秒的整数")
                 if k == "cf_api_token":
                     v = str(v).strip()
                     if v and not re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", v):
@@ -1396,12 +1458,43 @@ def h_settings_put(ctx):
                     if v and not re.fullmatch(r"[0-9a-f]{32}", v):
                         raise ApiError("Cloudflare Zone ID 应为 32 位十六进制")
                 raw[k] = v
-                s[k] = v
         if (raw.get("cf_api_token") or "") != old_cf_token \
                 or (raw.get("cf_account_id") or "") != old_cf_account:
             sbtool._CF_ZONE_CACHE.clear()  # 换账号后 zone 归属可能完全不同
         sbtool.save_json(sbtool.paths(BASE)["settings"], raw)
     return 200, {"ok": True}
+
+
+def load_sub_templates():
+    return sbtool.load_json_strict(os.path.join(BASE, "sub_templates.json"), {})
+
+
+def h_sub_template_get(ctx):
+    kind = ctx.match.group(1)
+    saved = load_sub_templates().get(kind)
+    default = subscription_templates.DEFAULTS[kind]
+    return 200, {"template": saved if saved is not None else default,
+                 "default": default, "custom": saved is not None}
+
+
+def h_sub_template_put(ctx):
+    kind = ctx.match.group(1)
+    if "template" not in ctx.body:
+        raise ApiError("缺少 template")
+    template = ctx.body["template"]
+    if template is not None:
+        try:
+            subscription_templates.validate(kind, template)
+        except ValueError as e:
+            raise ApiError(str(e)) from e
+    with PROC_LOCK:
+        saved = load_sub_templates()
+        if template is None:
+            saved.pop(kind, None)
+        else:
+            saved[kind] = template
+        sbtool.save_json(os.path.join(BASE, "sub_templates.json"), saved)
+    return h_sub_template_get(ctx)
 
 
 def h_settings_cf_test(ctx):
@@ -1423,22 +1516,23 @@ def h_settings_cf_test(ctx):
 
 def h_settings_admin(ctx):
     b = ctx.body
-    s = sbtool.get_settings(BASE)
-    if not sbtool.verify_password(b.get("old_password") or "", s.get("admin_pass_hash", "")):
-        raise ApiError("原密码错误", 403)
-    raw = sbtool.load_json_strict(sbtool.paths(BASE)["settings"], {})
-    new_name = (b.get("new_username") or "").strip() or s.get("admin_user", "admin")
-    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", new_name):
-        raise ApiError("用户名仅限字母/数字/_/-, 1-32 位")
-    if b.get("new_password"):
-        if len(b["new_password"]) < 6:
-            raise ApiError("新密码至少 6 位")
-        raw["admin_pass_hash"] = sbtool.hash_password(b["new_password"])
-    raw["admin_user"] = new_name
-    sbtool.save_json(sbtool.paths(BASE)["settings"], raw)
-    # 凭据变更后旧令牌自动失效(admin_ver 随密码哈希变化), 签发新令牌保持当前会话
-    return 200, {"ok": True, "token": make_token("admin", new_name, admin_ver()),
-                 "name": new_name}
+    with PROC_LOCK:
+        check_session(ctx.user, "admin")
+        path = sbtool.paths(BASE)["settings"]
+        raw = sbtool.load_json_strict(path, {})
+        if not sbtool.verify_password(b.get("old_password") or "", raw.get("admin_pass_hash", "")):
+            raise ApiError("原密码错误", 403)
+        new_name = (b.get("new_username") or "").strip() or raw.get("admin_user", "admin")
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", new_name):
+            raise ApiError("用户名仅限字母/数字/_/-, 1-32 位")
+        if b.get("new_password"):
+            if not isinstance(b["new_password"], str) or len(b["new_password"]) < 6:
+                raise ApiError("新密码至少 6 位")
+            raw["admin_pass_hash"] = sbtool.hash_password(b["new_password"])
+        raw["admin_user"] = new_name
+        sbtool.save_json(path, raw)
+        token = make_token("admin", new_name, admin_ver(raw))
+    return 200, {"ok": True, "token": token, "name": new_name}
 
 
 # ---- servers (远端服务器节点, 配置下发)
@@ -1931,7 +2025,6 @@ def h_agent_config(ctx):
         wait = min(max(int(ctx.query.get("wait") or 0), 0), 45)
     except ValueError:
         wait = 0
-    touch_server(ctx.sid, last_seen=int(time.time()))  # 心跳前置; 不用连接来源冒充公网 IP
     if wait:  # 限制单节点并发长轮询, 防被攻陷 token 耗尽面板线程
         with _CONFPULL_LOCK:
             n = _CONFPULL.get(ctx.sid, 0)
@@ -1939,6 +2032,7 @@ def h_agent_config(ctx):
                 raise ApiError("并发长轮询超限", 429)
             _CONFPULL[ctx.sid] = n + 1
     try:
+        touch_server(ctx.sid, last_seen=int(time.time()))  # 心跳前置; 不用连接来源冒充公网 IP
         deadline = time.time() + wait
         h = desired_hash(ctx.sid)
         while cur and h == cur and time.time() < deadline:
@@ -1952,13 +2046,22 @@ def h_agent_config(ctx):
                     _CONFPULL[ctx.sid] = left
                 else:
                     _CONFPULL.pop(ctx.sid, None)
-    touch_server(ctx.sid, last_seen=int(time.time()))
+    # 长轮询期间可能已撤销节点令牌或禁用该节点。
+    with PROC_LOCK:
+        if auth_agent(ctx.headers)[0] != ctx.sid:
+            raise ApiError("令牌无效", 401)
+        touch_server(ctx.sid, last_seen=int(time.time()))
+    agent_meta = {"agent_sha256": agent_py_sha256(),
+                  "heartbeat_interval": sbtool.get_settings(BASE)["node_heartbeat_interval"]}
     if cur and cur == h:
         # 即使配置未变也带上 agent 版本信息, 便于节点自更新
-        return 200, {"unchanged": True, "hash": h, "agent_sha256": agent_py_sha256()}
+        return 200, {"unchanged": True, "hash": h, **agent_meta}
     bundle = call_sbtool(sbtool.server_bundle, BASE, ctx.sid)
-    note_config_users(ctx.sid, bundle["config"])
-    bundle["agent_sha256"] = agent_py_sha256()
+    with PROC_LOCK:
+        if auth_agent(ctx.headers)[0] != ctx.sid:
+            raise ApiError("令牌无效", 401)
+        note_config_users(ctx.sid, bundle["config"])
+    bundle.update(agent_meta)
     return 200, bundle
 
 
@@ -2192,6 +2295,7 @@ def h_me(ctx):
 def h_me_password(ctx):
     name = ctx.user["name"]
     with PROC_LOCK:
+        check_session(ctx.user, "user")
         return _me_password_locked(name, ctx.body)
 
 
@@ -2209,13 +2313,14 @@ def _me_password_locked(name, b):
     u["panel_password_hash"] = sbtool.hash_password(new)
     u["sv"] = u.get("sv", 0) + 1  # 使旧会话失效
     sbtool.save_users(BASE, users)
-    return 200, {"ok": True, "token": make_token("user", name, str(u["sv"]))}
+    return 200, {"ok": True, "token": make_token("user", name, user_ver(u))}
 
 
 def h_me_refresh_token(ctx):
     """一键重置订阅链接: 换 token, 旧订阅地址立即失效"""
     name = ctx.user["name"]
     with PROC_LOCK:
+        check_session(ctx.user, "user")
         users = sbtool.load_users(BASE)
         u = users.get(name)
         if not u:
@@ -2273,6 +2378,8 @@ ROUTES = [
     ("POST", r"/api/rulesets/download", h_rulesets_download, "admin"),
     ("GET", r"/api/settings", h_settings_get, "admin"),
     ("PUT", r"/api/settings", h_settings_put, "admin"),
+    ("GET", r"/api/settings/templates/(singbox|mihomo)", h_sub_template_get, "admin"),
+    ("PUT", r"/api/settings/templates/(singbox|mihomo)", h_sub_template_put, "admin"),
     ("POST", r"/api/settings/admin", h_settings_admin, "admin"),
     ("POST", r"/api/settings/cf_test", h_settings_cf_test, "admin"),
     ("GET", r"/api/me", h_me, "user"),
@@ -2337,302 +2444,6 @@ def sub_page(name, links, sub_url):
     return page
 
 
-# ------------------------------------------------------------------ 订阅格式渲染
-
-def tagged_subscription_nodes(nodes, reserved):
-    """为客户端配置生成唯一 tag; 显示名仍保留在 v2ray 链接中, 重名时追加稳定 sid"""
-    used = set(reserved)
-    out = []
-    for i, n in enumerate(nodes):
-        item = dict(n)
-        base = str(n.get("name") or "node")
-        tag = base
-        suffix = str(n.get("sid") or i)
-        if not base.strip() or tag in used:
-            tag = "%s [%s]" % (base.strip() or "node", suffix)
-        while tag in used:
-            tag += "_"
-        used.add(tag)
-        item["_tag"] = tag
-        out.append(item)
-    return out
-
-
-def render_clash(nodes):
-    """mihomo/Clash 订阅: 完整配置, 与 sing-box 订阅等价的分流结构
-    (sniff 嗅探 → 内网直连 → 国内域名直连 → 国外域名代理 → 国内IP直连 → 兜底代理),
-    fakeip + DNS 防泄露 (未分类域名经代理解析, 直连解析走国内 DNS 不依赖代理)。
-    规则集经代理下载 (proxy: 节点选择), 解决 GitHub 直连被墙导致规则下载失败、全部流量落 MATCH 的问题。"""
-    nodes = tagged_subscription_nodes(nodes, {"节点选择", "自动选择", "DIRECT"})
-    has_real = any(not n.get("socks") for n in nodes)
-    ns1 = "https://1.1.1.1/dns-query#节点选择" if has_real else "https://223.6.6.6/dns-query"
-    ns2 = "https://8.8.8.8/dns-query#节点选择" if has_real else "https://119.29.29.29/dns-query"
-    lines = [
-        "# ksing-ui 订阅 (mihomo)",
-        "mixed-port: 7890",
-        "allow-lan: false",
-        "mode: rule",
-        "log-level: warning",
-        "external-controller: 127.0.0.1:9090",
-        "sniffer:",                 # 等价 sing-box 的 sniff: 从 TLS/HTTP/QUIC 嗅探域名
-        "  enable: true",           #   国内域名走 fake-ip-filter 出真实 IP, 客户端按 IP 连接,
-        "  parse-pure-ip: true",    #   无域名可匹配域名规则 → 嗅探 SNI/Host 恢复域名后再分流
-        "  override-destination: false",  # 不替换实际连接目标 (保留原 IP, 规则匹配仍用嗅探域名)
-        "  sniff:",
-        "    HTTP:",
-        "      ports: [80, 8080-8880]",
-        "    TLS:",
-        "      ports: [443, 8443]",
-        "    QUIC:",
-        "      ports: [443, 8443]",
-        "tun:",
-        "  enable: true",
-        "  stack: mixed",
-        "  auto-route: true",
-        "  auto-detect-interface: true",
-        "  strict-route: true",       # 严格路由: 阻止多宿主(WiFi+有线/虚拟网卡)时 DNS 绕过隧道泄露
-        "  dns-hijack:",            # 拦截所有明文 DNS (含硬编码 DNS 的应用), 防泄露
-        "    - any:53",
-        "    - tcp://any:53",
-        "dns:",
-        "  enable: true",
-        "  listen: 127.0.0.1:1053",   # 仅本机监听 (0.0.0.0 会暴露到局域网)
-        "  enhanced-mode: fake-ip",  # fakeip: 域名先路由后解析, 客户端拿到假 IP 不触发本地解析
-        "  fake-ip-range: 198.18.0.1/16",
-        "  fake-ip-ttl: 1",          # 假 IP 回应 TTL=1: 客户端/系统不缓存, 每次现查
-        "  fake-ip-filter:",         # 仅本地域名走真实 IP; 其余 (含国内域名) 一律 fake-ip —
-        "    - '*.lan'",            #   解析时机推迟到出站: 直连出站用 direct-nameserver (国内),
-        "    - '*.local'",          #   代理出站由节点远端解析 — rule/global/direct 三种模式行为一致,
-        "    - 'localhost.*'",      #   全局模式不会残留任何国内 DNS 查询
-        # 注: mihomo 核心暂无禁用 DNS 缓存的选项 (官方 issue #1853); 但 fake-ip 设计下
-        # 代理流量始终把域名交给当前选中节点现解析, 缓存只影响规则匹配与直连解析 (受上游 TTL 约束)
-        "  default-nameserver:",     # 仅用于解析下面的 DoH 服务器域名
-        "    - 223.5.5.5",
-        "    - 119.29.29.29",
-        "  nameserver:",             # 有真实节点时走代理加密 DNS; 信息-only 时退化为国内 DoH
-        "    - " + ns1,
-        "    - " + ns2,
-        "  proxy-server-nameserver:",  # 节点域名解析只用国内 DNS (代理未就绪时可用)
-        "    - https://223.6.6.6/dns-query",
-        "  direct-nameserver:",      # 直连出站 (DIRECT) 的域名解析走国内 DNS — 仅真正直连时使用,
-        "    - https://223.6.6.6/dns-query",  # 全局模式下无直连出站 → 零国内 DNS 查询
-        "    - https://119.29.29.29/dns-query",
-        "  respect-rules: true",       # DNS 查询遵循路由规则 (#节点选择 后缀走代理)
-        "proxies:",
-    ]
-    for n in nodes:
-        lines.append("  - name: %s" % json.dumps(n["_tag"], ensure_ascii=False))
-        if n.get("socks"):  # 信息节点: 不可用, 名称即状态
-            lines.append("    type: socks5")
-            lines.append("    server: %s" % json.dumps(n["server"]))
-            lines.append("    port: %d" % n["port"])
-            lines.append("    udp: true")
-            continue
-        lines.append("    type: anytls")
-        lines.append("    server: %s" % json.dumps(n["server"]))
-        lines.append("    port: %d" % n["port"])
-        lines.append("    password: %s" % json.dumps(n["password"]))
-        if n["sni"]:
-            lines.append("    sni: %s" % json.dumps(n["sni"]))
-        lines.append("    skip-cert-verify: %s" % ("true" if n["insecure"] else "false"))
-        lines.append("    udp: true")
-    names = [json.dumps(n["_tag"], ensure_ascii=False) for n in nodes]
-    real_names = [json.dumps(n["_tag"], ensure_ascii=False) for n in nodes if not n.get("socks")]
-    select_names = (["自动选择"] if real_names else []) + names
-    lines += [
-        "proxy-groups:",
-        "  - name: 节点选择",
-        "    type: select",
-        "    proxies: [%s]" % ", ".join(select_names or ["DIRECT"]),
-    ]
-    if real_names:
-        lines += [
-            "  - name: 自动选择",
-            "    type: url-test",
-            "    url: http://www.gstatic.com/generate_204",
-            "    interval: 300",
-            "    proxies: [%s]" % ", ".join(real_names),
-        ]
-    if real_names:
-        lines += [
-            "rule-providers:",   # 全部经代理下载, 避免 GitHub 直连被墙导致规则为空
-        "  cn-site:",
-        "    type: http",
-        "    behavior: domain",
-        "    format: mrs",
-        "    proxy: 节点选择",
-        # 注意用 cn 而非 geolocation-cn: 后者缺 qq/taobao/jd/bilibili 等主流国内域名
-        "    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs",
-        "    path: ./rules/ksing-cn-site.mrs",
-        "    interval: 86400",
-        "  gfw-site:",
-        "    type: http",
-        "    behavior: domain",
-        "    format: mrs",
-        "    proxy: 节点选择",
-        "    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.mrs",
-        "    path: ./rules/ksing-gfw-site.mrs",
-        "    interval: 86400",
-        "  cn-ip:",
-        "    type: http",
-        "    behavior: ipcidr",
-        "    format: mrs",
-        "    proxy: 节点选择",
-        "    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs",
-        "    path: ./rules/ksing-cn-ip.mrs",
-        "    interval: 86400",
-        "rules:",
-        "  # 等价 sing-box 的 ip_is_private → direct (no-resolve: 不触发解析, 纯 IP 匹配)",
-        "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-        "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-        "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-        "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
-        "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-        "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-        "  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
-        "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
-        "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-        "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-        "  # 域名规则在前 (fake-ip 模式下不触发解析): 国内直连, 国外代理",
-        "  - RULE-SET,cn-site,DIRECT",
-        "  - RULE-SET,gfw-site,节点选择",
-        "  # IP 规则在后 (需解析, 未分类域名经兜底 nameserver 代理解析后判国内 IP)",
-        "  - RULE-SET,cn-ip,DIRECT",
-        "  - MATCH,节点选择",
-    ]
-    if not real_names:
-        # 信息-only: 不声明任何远程 rule-provider, 客户端可立即启动查看流量/到期状态
-        lines += [
-            "rules:",
-            "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-            "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-            "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-            "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
-            "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-            "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-            "  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
-            "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
-            "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-            "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-            "  - MATCH,节点选择",
-        ]
-    return "\n".join(lines) + "\n"
-
-
-def render_singbox(nodes):
-    """sing-box 完整客户端配置订阅 (等价分流: 国内直连/国外代理, DNS 国内外分离)"""
-    nodes = tagged_subscription_nodes(nodes, {"selector", "urltest", "direct"})
-    tags = [n["_tag"] for n in nodes]
-    # 信息节点不参与 urltest; 没有真实节点时直接省略 urltest, 避免测速池只剩死节点
-    real_tags = [n["_tag"] for n in nodes if not n.get("socks")]
-    selector_outbounds = (["urltest"] if real_tags else []) + tags
-    if not selector_outbounds:
-        selector_outbounds = ["direct"]
-    outbounds = [{
-        "type": "selector", "tag": "selector", "outbounds": selector_outbounds,
-        "default": "urltest" if real_tags else selector_outbounds[0],
-    }]
-    if real_tags:
-        outbounds.append({"type": "urltest", "tag": "urltest", "outbounds": real_tags,
-                          "url": "http://www.gstatic.com/generate_204", "interval": "3m"})
-    for n in nodes:
-        if n.get("socks"):  # 信息节点: 不可用, 名称即状态
-            outbounds.append({"type": "socks", "tag": n["_tag"],
-                              "server": n["server"], "server_port": n["port"]})
-            continue
-        outbounds.append({
-            "type": "anytls", "tag": n["_tag"],
-            "server": n["server"], "server_port": n["port"],
-            "password": n["password"],
-            "tls": {"enabled": True, "server_name": n["sni"], "insecure": n["insecure"]},
-        })
-    outbounds.append({"type": "direct", "tag": "direct"})
-
-    def rs(tag, url):
-        return {"type": "remote", "format": "binary", "tag": tag, "url": url}
-
-    gh = "https://raw.githubusercontent.com"
-    cfg = {
-        "log": {"level": "info"},
-        # cache_file 仅保留规则集缓存 (大文件, 变更少); store_dns 已去除 — DNS 不持久化
-        "experimental": {"cache_file": {"enabled": True}},
-        "dns": {
-            "servers": [
-                {"type": "https", "tag": "local", "server": "223.6.6.6", "server_port": 443,
-                 "path": "/dns-query", "tls": {"enabled": True, "server_name": "dns.alidns.com"}},
-                {"type": "https", "tag": "remote", "server": "1.1.1.1",
-                 "path": "/dns-query", "detour": "selector",
-                 "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}},
-                {"type": "https", "tag": "remote-us", "server": "8.8.8.8",
-                 "path": "/dns-query", "detour": "selector",
-                 "tls": {"enabled": True, "server_name": "dns.google"}},
-            ],
-            "rules": [
-                {"action": "route", "rule_set": "geosite-google", "server": "remote-us"},
-                {"action": "route", "rule_set": "geosite-cn", "server": "local"},
-                {"action": "route", "rule_set": "ext-cn-domain", "server": "local"},
-            ],
-            "final": "remote",
-            "strategy": "prefer_ipv4",
-            # 禁用 DNS 缓存: 每次查询都按分流规则现查 — 切节点/切模式/规则变更后
-            # 不再返回旧出口解析的过期结果 (原 optimistic 会在 10 分钟内继续回过期缓存)
-            "disable_cache": True,
-        },
-        "http_clients": [{"tag": "rule-set-downloader", "detour": "selector"}],
-        "inbounds": [{
-            "type": "tun", "tag": "tun-in",
-            "interface_name": "ksing0",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9875::1/126"],
-            "auto_route": True, "strict_route": True,
-        }],
-        "outbounds": outbounds,
-        "route": {
-            "auto_detect_interface": True,
-            "default_domain_resolver": {"server": "local"},
-            "default_http_client": "rule-set-downloader",
-            "rule_set": [
-                rs("geoip-cn", gh + "/SagerNet/sing-geoip/rule-set/geoip-cn.srs"),
-                # 注意用 MetaCubeX cn 而非 SagerNet geolocation-cn: 后者缺 qq/taobao/jd 等主流国内域名
-                rs("geosite-cn", gh + "/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"),
-                rs("ext-cn-domain", gh + "/xmdhs/cn-domain-list/rule-set/ext-cn-list.srs"),
-                rs("geosite-!cn", gh + "/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"),
-                rs("geosite-google", gh + "/SagerNet/sing-geosite/rule-set/geosite-google.srs"),
-                rs("geoip-google", gh + "/MetaCubeX/meta-rules-dat/sing/geo/geoip/google.srs"),
-            ],
-            "rules": [
-                {"action": "sniff"},
-                {"protocol": "dns", "action": "hijack-dns"},
-                {"ip_is_private": True, "action": "route", "outbound": "direct"},
-                {"rule_set": "geosite-cn", "action": "route", "outbound": "direct"},
-                {"rule_set": "ext-cn-domain", "action": "route", "outbound": "direct"},
-                {"rule_set": "geosite-!cn", "action": "route", "outbound": "selector"},
-                {"action": "resolve", "strategy": "prefer_ipv4"},
-                {"type": "logical", "mode": "and",
-                 "rules": [{"rule_set": "geoip-cn"},
-                           {"rule_set": "geosite-!cn", "invert": True}],
-                 "action": "route", "outbound": "direct"},
-            ],
-            "final": "selector",
-        },
-    }
-    if not real_tags:
-        # 信息-only 订阅: 去掉远程规则集/代理 DNS 等启动依赖, 客户端可立即启动查看状态;
-        # 最终流量仍走 selector 中的不可用信息节点, 保持 fail-closed 而非偷偷直连。
-        cfg["dns"] = {
-            "servers": [{"type": "udp", "tag": "local", "server": "223.5.5.5", "server_port": 53}],
-            "rules": [], "final": "local", "strategy": "prefer_ipv4", "disable_cache": True,
-        }
-        cfg.pop("http_clients", None)
-        cfg["route"].pop("default_http_client", None)
-        cfg["route"]["rule_set"] = []
-        cfg["route"]["rules"] = [
-            {"action": "sniff"},
-            {"protocol": "dns", "action": "hijack-dns"},
-            {"ip_is_private": True, "action": "route", "outbound": "direct"},
-        ]
-    return json.dumps(cfg, ensure_ascii=False, indent=2)
-
-
 def sub_format(handler):
     """订阅格式: ?type= 优先, 否则 UA 嗅探; 返回 singbox / clash / v2ray"""
     t = (handler.sub_query.get("type") or handler.sub_query.get("format") or "").lower()
@@ -2650,7 +2461,9 @@ def sub_format(handler):
     return "v2ray"
 
 
-def handle_sub(handler, token):
+def handle_sub(handler, token, s):
+    if not sub_ua_allowed(handler.headers, s["sub_user_agents"]):
+        raise ApiError("订阅不允许此 User-Agent", 403)
     users = sbtool.load_users(BASE)
     found = None
     for name, u in users.items():
@@ -2662,12 +2475,11 @@ def handle_sub(handler, token):
         handler.send_json(404, {"error": "订阅不存在"})
         return
     name, u = found
-    s = sbtool.get_settings(BASE)
     req_host = request_host_port(handler.headers)
     scheme = "https" if handler.headers.get("X-Forwarded-Proto") == "https" else "http"
     v = user_view(name, u, s, req_host, scheme)
     accept = handler.headers.get("Accept", "")
-    if "text/html" in accept and not handler.sub_query.get("type"):
+    if "text/html" in accept and not (handler.sub_query.get("type") or handler.sub_query.get("format")):
         handler.send_html(200, sub_page(name, v["links"], v["sub_url"]))
         return
     # 信息节点置顶 (流量/到期状态常驻客户端); 过期/耗尽/禁用后真实节点已被剔除, 只剩状态
@@ -2679,12 +2491,14 @@ def handle_sub(handler, token):
                 "Profile-Update-Interval": "12"}
     fmt = sub_format(handler)
     if fmt == "clash":
-        handler._send(200, render_clash(nodes), "application/x-yaml; charset=utf-8",
+        handler._send(200, subscription_templates.render("mihomo", nodes, load_sub_templates().get("mihomo")),
+                      "application/x-yaml; charset=utf-8",
                       dict(info_hdr, **{
                           "Content-Disposition": "attachment; filename*=UTF-8''ksing.yaml"}))
         return
     if fmt == "singbox":
-        handler._send(200, render_singbox(nodes), "application/json; charset=utf-8",
+        handler._send(200, subscription_templates.render("singbox", nodes, load_sub_templates().get("singbox")),
+                      "application/json; charset=utf-8",
                       dict(info_hdr, **{
                           "Content-Disposition": "attachment; filename*=UTF-8''ksing.json"}))
         return
@@ -2746,8 +2560,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if ctype.startswith("application/json"):
+        if ctype.startswith("application/json") or self._private_response:
             self.send_header("Cache-Control", "no-store")
+        if self._subscription_response:
+            self.send_header("Vary", "User-Agent, Accept")
         if self.close_connection:
             self.send_header("Connection", "close")  # 告知客户端勿复用即将关闭的连接
         for k, v in (extra or {}).items():
@@ -2766,20 +2582,33 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, text, "text/plain; charset=utf-8", headers)
 
     # ---- request helpers
+    def request_length(self):
+        """只支持单一、定长的请求体；不接受歧义 framing 或 GET 请求体。"""
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding") or len(lengths) > 1 \
+                or (lengths and not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip())):
+            self.close_connection = True
+            raise ApiError("请求体长度非法或使用了不支持的传输编码")
+        n = int(lengths[0]) if lengths else 0
+        if n and self.command not in ("POST", "PUT", "DELETE"):
+            self.close_connection = True
+            raise ApiError("此方法不接受请求体")
+        return n
+
     def read_body(self, max_bytes=4 * 1024 * 1024):
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
-        if n <= 0:
+        n = self._request_length
+        if not n:
             return {}
         if n > max_bytes:
             self.close_connection = True  # 残留 body 不读, 断开防破坏 keep-alive 解析
             raise ApiError("请求体过大", 413)
         raw = self.rfile.read(n)
         try:
+            if len(raw) != n:
+                self.close_connection = True
+                raise ValueError("incomplete body")
             obj = json.loads(raw.decode("utf-8"))
-        except Exception:
+        except (ValueError, RecursionError):
             raise ApiError("请求体必须是 JSON")
         if not isinstance(obj, dict):
             raise ApiError("请求体必须是 JSON 对象")
@@ -2847,26 +2676,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def _drop_unread_body(self):
         """请求体尚未读取时关闭连接: 残留字节会被 keep-alive 误当成下一个请求"""
-        if self.command in ("POST", "PUT", "DELETE"):
+        if self._request_length:
             self.close_connection = True
 
     def dispatch(self):
-        parsed = urllib.parse.urlparse(self.path)
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(parsed.query, max_num_fields=64)
+        except ValueError as e:
+            self._drop_unread_body()
+            raise ApiError("请求地址非法") from e
+        if parsed.scheme or parsed.netloc:
+            self._drop_unread_body()
+            raise ApiError("请求地址非法")
         raw_path = parsed.path
         path = urllib.parse.unquote(raw_path)  # agent/订阅/静态路径使用解码后的 path
-        query = urllib.parse.parse_qs(parsed.query)
         query = {k: v[0] for k, v in query.items()}
 
         # agent 通道 (与面板同端口): /agent/*
-        if path.startswith("/agent/") and self.handle_agent(path, query):
-            return
+        if path.startswith("/agent/"):
+            self._private_response = True
+            if self.handle_agent(path, query):
+                return
 
         # 订阅 (路径可通过设置 sub_path 自定义)
-        sub_path = re.escape(sbtool.get_settings(BASE).get("sub_path") or "sub")
+        s = sbtool.get_settings(BASE)
+        sub_path = re.escape(s.get("sub_path") or "sub")
         m = re.fullmatch(r"/%s/([A-Za-z0-9_\-]+)" % sub_path, path)
-        if m and self.command == "GET":
+        if m:
+            self._subscription_response = self._private_response = True
+            if self.command not in ("GET", "HEAD"):
+                self._drop_unread_body()
+                raise ApiError("订阅只支持 GET", 405)
             self.sub_query = query
-            handle_sub(self, m.group(1))
+            handle_sub(self, m.group(1), s)
             return
 
         # API
@@ -2910,12 +2753,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             path = "/index.html"
         rel = os.path.normpath(path).lstrip("/")
-        fp = os.path.join(WEB_DIST, rel)
-        if not fp.startswith(os.path.abspath(WEB_DIST) + os.sep) and rel != "index.html":
-            fp = os.path.join(WEB_DIST, "index.html")
-        if not os.path.isfile(fp):
-            fp = os.path.join(WEB_DIST, "index.html")
-        if not os.path.isfile(fp):
+        root = os.path.realpath(WEB_DIST)
+        index = os.path.realpath(os.path.join(root, "index.html"))
+        # realpath 避免 web/dist 内的符号链接间接暴露面板数据。
+        fp = os.path.realpath(os.path.join(root, rel)) if "\0" not in rel else index
+        if not fp.startswith(root + os.sep) or not os.path.isfile(fp):
+            fp = index
+        if not fp.startswith(root + os.sep) or not os.path.isfile(fp):
             self.send_text(503, "前端未构建: 请先 cd web && npm run build")
             return
         ctype = mimetypes.guess_type(fp)[0] or "application/octet-stream"
@@ -2929,7 +2773,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, ctype, headers)
 
     def _handle(self):
+        self._private_response = self._subscription_response = False
         try:
+            self._request_length = self.request_length()
             self.dispatch()
         except ApiError as e:
             self.send_json(e.code, {"error": str(e)})
@@ -2944,6 +2790,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     do_GET = _handle
+    do_HEAD = _handle
     do_POST = _handle
     do_PUT = _handle
     do_DELETE = _handle

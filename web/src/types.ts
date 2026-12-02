@@ -198,6 +198,12 @@ export interface Settings {
   sub_host: string
   sub_path: string
   sub_port?: number
+  sub_user_agents: string[]
+  node_padding_scheme: string[]
+  default_node_padding_scheme: string[]
+  node_tcp_keep_alive: number
+  node_tcp_keep_alive_interval: number
+  node_heartbeat_interval: number
   cf_token_set?: boolean
   cf_account_id?: string
   cf_zone_id?: string

@@ -1,0 +1,65 @@
+{
+  "log": {"level": "info"},
+  "experimental": {"cache_file": {"enabled": true}},
+  "dns": {
+    "servers": [
+      {"type": "https", "tag": "local", "server": "223.6.6.6", "server_port": 443,
+       "path": "/dns-query", "tls": {"enabled": true, "server_name": "dns.alidns.com"}},
+      {"type": "https", "tag": "remote", "server": "1.1.1.1", "path": "/dns-query",
+       "detour": "selector", "tls": {"enabled": true, "server_name": "cloudflare-dns.com"}},
+      {"type": "https", "tag": "remote-us", "server": "8.8.8.8", "path": "/dns-query",
+       "detour": "selector", "tls": {"enabled": true, "server_name": "dns.google"}}
+    ],
+    "rules": [
+      {"action": "route", "rule_set": "geosite-google", "server": "remote-us"},
+      {"action": "route", "rule_set": "geosite-cn", "server": "local"},
+      {"action": "route", "rule_set": "ext-cn-domain", "server": "local"}
+    ],
+    "final": "remote",
+    "strategy": "prefer_ipv4",
+    "disable_cache": true
+  },
+  "http_clients": [{"tag": "rule-set-downloader", "detour": "selector"}],
+  "inbounds": [
+    {"type": "tun", "tag": "tun-in", "interface_name": "ksing0",
+     "address": ["172.19.0.1/30", "fdfe:dcba:9875::1/126"], "auto_route": true, "strict_route": true}
+  ],
+  "outbounds": [
+    {"type": "selector", "tag": "selector", "outbounds": ["urltest", "${KSING_ALL_TAGS}"], "default": "urltest"},
+    {"type": "urltest", "tag": "urltest", "outbounds": ["${KSING_REAL_TAGS}"],
+     "url": "http://www.gstatic.com/generate_204", "interval": "3m"},
+    "${KSING_NODES}",
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": {"server": "local"},
+    "default_http_client": "rule-set-downloader",
+    "rule_set": [
+      {"type": "remote", "format": "binary", "tag": "geoip-cn",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"},
+      {"type": "remote", "format": "binary", "tag": "geosite-cn",
+       "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"},
+      {"type": "remote", "format": "binary", "tag": "ext-cn-domain",
+       "url": "https://raw.githubusercontent.com/xmdhs/cn-domain-list/rule-set/ext-cn-list.srs"},
+      {"type": "remote", "format": "binary", "tag": "geosite-!cn",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"},
+      {"type": "remote", "format": "binary", "tag": "geosite-google",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs"},
+      {"type": "remote", "format": "binary", "tag": "geoip-google",
+       "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/google.srs"}
+    ],
+    "rules": [
+      {"action": "sniff"},
+      {"protocol": "dns", "action": "hijack-dns"},
+      {"ip_is_private": true, "action": "route", "outbound": "direct"},
+      {"rule_set": "geosite-cn", "action": "route", "outbound": "direct"},
+      {"rule_set": "ext-cn-domain", "action": "route", "outbound": "direct"},
+      {"rule_set": "geosite-!cn", "action": "route", "outbound": "selector"},
+      {"action": "resolve", "strategy": "prefer_ipv4"},
+      {"type": "logical", "mode": "and", "rules": [{"rule_set": "geoip-cn"}, {"rule_set": "geosite-!cn", "invert": true}],
+       "action": "route", "outbound": "direct"}
+    ],
+    "final": "selector"
+  }
+}

@@ -25,7 +25,7 @@ AnyTLS 中控面板：纯官方 sing-box 裸核节点 + 集中配置下发 + v2r
 - **证书管理**：节点 sing-box 原生 ACME(Let's Encrypt）自动申请续签；IPv4/IPv6 使用不同域名并分别校验 A/AAAA，IPv6 未就绪只暂停该族；也支持 IP 自签（selfip）与显式 unsafe
 - **Cloudflare DNS**：CF Token 只存中控（接口只写不回显），节点上报 IP 后中控自动建 A/AAAA 记录并随 IP 变化更新；v4/v6 域名强制分离
 - **流量统计**：v2ray StatsService(gRPC）按用户/节点累计，仪表盘排名
-- **订阅**：按用户生成，sing-box / mihomo(Clash) / v2rayN 三格式（UA 嗅探或 `?type=`);mihomo 配置 fakeip + 防 DNS 泄露；自定义订阅 host/路径，一键重置换发
+- **订阅**：按用户生成 sing-box / mihomo(Clash) / v2rayN 三格式（UA 嗅探或 `?type=`）；管理员可修改客户端模板、订阅 host/路径和 UA 白名单
 - **面板账号**：管理员 + 多用户独立登录（用户只见自己的节点与订阅）；亮/暗主题；移动端适配
 
 ## 快速开始
@@ -56,7 +56,7 @@ python3 /opt/ksing-ui/server.py --dir /etc/ksing-ui --listen 0.0.0.0 --port 8080
 
 打开 `http://<IP>:8080`，首次访问设置管理员密码。
 
-> 注意：面板本身是明文 HTTP，公网使用请套 TLS 反代或仅监听可信网络。节点与面板共用面板端口；HTTPS 部署时使用自签 CA + 指纹钉扎，明文 HTTP 会明确提示风险。
+> 首次初始化前请把端口限制在本机或可信管理网络，设置管理员密码后再对外开放。公网部署请使用 HTTPS 反代，并阻止公网绕过反代直连明文端口。节点与面板共用面板端口；节点支持公开信任的证书或自签 CA + 指纹校验。不要在不可信网络使用明文 HTTP 安装节点。
 
 ### 2. 接入节点（每台 VPS)
 
@@ -82,6 +82,12 @@ python3 /opt/ksing-ui/server.py --dir /etc/ksing-ui --listen 0.0.0.0 --port 8080
 - **规则集**：内置 sing-geoip / sing-geosite / meta-rules-dat / cn-domain-list 等来源，`sbtool.py update` 全量下载，面板可搜索
 - **用户**：添加用户（可设面板密码让其登录看自己订阅）；订阅三格式地址一键复制/重置
 - **证书页**：所有节点证书状态一览（过期时间/剩余天数/签发者）
+
+### 4. 订阅与节点默认配置
+
+- **设置 → 订阅默认模板**：sing-box 用 JSON 编辑，mihomo 用 YAML 编辑；可加载或恢复项目内置模板。保留顶层 `outbounds`（sing-box）或 `proxies`（mihomo）列表中的 `${KSING_NODES}`，它会被替换为该用户可见的节点。分组成员列表可用 `${KSING_ALL_TAGS}`（全部节点，含状态条目）或 `${KSING_REAL_TAGS}`（仅可用节点）。无可用节点时继续下发内置状态配置；v2rayN 链接不受模板影响。保存检查格式和占位符，不代替客户端内核的兼容性检查。mihomo 注释和缩进不会保留。
+- **设置 → 节点默认配置**：Padding 一行一项，留空用内置方案；TCP 保活为秒，`0` 用核心默认值。修改会随节点配置下发，由节点执行 `sing-box check` 后应用。Agent 心跳为状态及流量上报间隔（5–60 秒，默认 10）；新版本 Agent 会在拉取时更新间隔，不需重启 sing-box。旧 Agent 需先升级（通过 HTTPS 自更新，或手动升级）。
+- **设置 → 订阅发布 → User-Agent 白名单**：每行一个 UA，不区分大小写。默认精确匹配，如 `MyClient/1.0`；可用末尾 `*` 做前缀匹配，如 `mihomo/*`。留空不限制；启用后缺失或不匹配的 UA 返回 `403`，即使显式指定格式或打开浏览器落地页也一样。只限制订阅链接，不影响面板或 Agent 接口。UA 可被客户端自行设置，不能代替订阅令牌；反代应保留 UA 且不要缓存订阅响应。
 
 ## CLI（可选）
 
@@ -115,6 +121,9 @@ python3 sbtool.py --dir /etc/ksing-ui search geoip cn         # 查规则集
 # 前端改动后重新构建
 cd web && npm install && npm run build && cd ..
 
+# 后端回归测试（含本地 HTTP 测试）
+python3 -m unittest discover -s tests -v
+
 # 本地起面板（开发）
 python3 server.py --dir ./sbdata --listen 127.0.0.1 --port 8080
 ```
@@ -125,3 +134,4 @@ python3 server.py --dir ./sbdata --listen 127.0.0.1 --port 8080
 - agent 通道与面板共用监听地址；HTTPS 部署时使用自签 CA + 证书钉扎，安装命令还校验脚本哈希
 - 数据目录（含全部密码/凭据）权限 600/700，请做好备份
 - 面板 HTTP 明文仅限可信网络；公网部署务必加 TLS 反代
+- 防御性源码审查结果、已修复问题与部署建议见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。本次更新后普通用户的旧面板会话需要重新登录，订阅链接不受影响。

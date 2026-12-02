@@ -1,9 +1,7 @@
 #!/bin/bash
 # ksing-ui 节点一键安装: 裸核 sing-box (官方源码 + with_v2ray_api) + ksing-agent
 # 用法(由面板生成, 含脚本哈希与 CA 指纹校验):
-#   curl -fsSLk '<面板>/agent/install.sh' -o /tmp/ks-i.sh \
-#     && echo '<脚本sha256>  /tmp/ks-i.sh' | sha256sum -c \
-#     && bash /tmp/ks-i.sh '<面板url>' '<sid>' '<安装令牌>' '<CA指纹sha256>'
+#   使用面板生成的命令（包含私有临时目录、脚本 SHA-256 与面板 CA 指纹）。
 # 第 3 个参数是一次性安装令牌: 兑换成永久节点令牌后立即作废, 重放安装命令无效
 set -euo pipefail
 
@@ -25,7 +23,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "不支持的架构: $(uname -m)"; exit 1 ;;
 esac
-[[ "$PANEL_URL" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || { echo "面板地址非法"; exit 1; }
+[[ "$PANEL_URL" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(:[0-9]{1,5})?$ ]] || { echo "面板地址非法"; exit 1; }
 [[ "$PANEL_URL" =~ ^http:// ]] && echo "!! 警告: 面板为明文 HTTP, 节点与面板间通信(含节点 token)不加密, 生产环境请用 nginx 反代加 TLS"
 [[ "$SID" =~ ^[0-9a-f]{8}$ ]] || { echo "sid 非法"; exit 1; }
 [[ "$TOKEN" =~ ^[0-9a-f]{64}$ ]] || { echo "token 非法"; exit 1; }
@@ -36,12 +34,12 @@ chmod 700 "$DIR"
 
 USE_PANEL_CA=0
 if [[ "$PANEL_URL" =~ ^https:// ]]; then
-  if curl -fsSL --max-time 15 "$PANEL_URL/agent/ca.pem" -o /dev/null 2>/dev/null; then
+  if curl -q -fsS --max-time 15 "$PANEL_URL/agent/ca.pem" -o /dev/null 2>/dev/null; then
     echo "面板使用公开受信证书 (如 nginx 反代), 走系统 CA 校验"
     rm -f "$DIR/panel-ca.pem"
   else
     # 面板自签证书: 下载 CA 并校验指纹 (TOFU 通道上防 MITM 换证书)
-    curl -fsSLk "$PANEL_URL/agent/ca.pem" -o "$DIR/panel-ca.pem"
+    curl -q -fsSk --max-time 30 "$PANEL_URL/agent/ca.pem" -o "$DIR/panel-ca.pem"
     GOT_FP="$(openssl x509 -in "$DIR/panel-ca.pem" -outform DER | sha256sum | cut -d' ' -f1)"
     [ "$GOT_FP" = "$CA_FP" ] || { echo "面板 CA 指纹不匹配! 期望 $CA_FP 实际 $GOT_FP , 可能遭遇中间人攻击, 终止。"; rm -f "$DIR/panel-ca.pem"; exit 1; }
     chmod 644 "$DIR/panel-ca.pem"
@@ -70,17 +68,16 @@ if ! [[ "$PHOST" =~ ^[0-9.]+$ ]] && ! [[ "$PHOST" =~ ^[0-9a-fA-F:]+$ ]]; then
   PHOST="$RIP"
 fi
 case "$PHOST" in *:*) RHOST="[$PHOST]" ;; *) RHOST="$PHOST" ;; esac  # IPv6 需方括号
+CURL=(curl -q -fsSL --max-redirs 0 --connect-timeout 15 --max-time 180)  # 遇到重定向报错
 if [ "$USE_PANEL_CA" = "1" ]; then
-  CURL="curl -fsSL --cacert $DIR/panel-ca.pem --resolve ksing-panel-agent:$PPORT:$RHOST"
-else
-  CURL="curl -fsSL"   # 系统 CA (https) 或明文 (http)
+  CURL+=(--cacert "$DIR/panel-ca.pem" --resolve "ksing-panel-agent:$PPORT:$RHOST")
 fi
 PINNED_URL="https://ksing-panel-agent:$PPORT"
 
 # 一次性安装令牌兑换永久节点令牌: 每个安装命令只能执行一次, 兑换即作废
 if [ "$USE_PANEL_CA" = "1" ]; then API_URL="$PINNED_URL"; else API_URL="$PANEL_URL"; fi
 echo "[0/5] 兑换永久节点令牌 (安装令牌一次性, 已自动作废) ..."
-ACT="$($CURL -X POST -H "Authorization: Bearer $TOKEN" "$API_URL/agent/activate")" || {
+ACT="$("${CURL[@]}" -X POST -H "Authorization: Bearer $TOKEN" "$API_URL/agent/activate")" || {
   echo "!! 安装令牌无效或已被使用 (每个安装命令只能执行一次)。"
   echo "!! 请在面板对该节点执行「重新部署」获取新的安装命令。"
   exit 1
@@ -89,13 +86,13 @@ TOKEN="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("token",""))
 [[ "$TOKEN" =~ ^[0-9a-f]{64}$ ]] || { echo "令牌兑换响应异常: ${ACT:0:200}"; exit 1; }
 
 echo "[1/5] 下载 sing-box ($ARCH) ..."
-$CURL -H "Authorization: Bearer $TOKEN" "$API_URL/agent/binary/$ARCH" -o "$BIN.new"
+"${CURL[@]}" -H "Authorization: Bearer $TOKEN" "$API_URL/agent/binary/$ARCH" -o "$BIN.new"
 chmod 755 "$BIN.new"
 mv "$BIN.new" "$BIN"
 "$BIN" version
 
 # 节点元信息: 证书模式/域名/端口等 (面板统一管理)
-META="$($CURL -H "Authorization: Bearer $TOKEN" "$API_URL/agent/node-meta")"
+META="$("${CURL[@]}" -H "Authorization: Bearer $TOKEN" "$API_URL/agent/node-meta")"
 CERT_MODE="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("cert_mode",""))' <<<"$META")"
 SNI="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("sni",""))' <<<"$META")"
 DOMAIN="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("domain",""))' <<<"$META")"
@@ -162,7 +159,7 @@ EOF
 chmod 600 "$DIR/agent.json"
 
 echo "[4/5] 安装 agent ..."
-$CURL -H "Authorization: Bearer $TOKEN" "$API_URL/agent/agent.py" -o "$DIR/agent.py"
+"${CURL[@]}" -H "Authorization: Bearer $TOKEN" "$API_URL/agent/agent.py" -o "$DIR/agent.py"
 chmod 700 "$DIR/agent.py"
 
 echo "[5/5] 注册并启动 systemd 服务 ..."

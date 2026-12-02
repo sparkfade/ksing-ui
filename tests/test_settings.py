@@ -1,0 +1,265 @@
+import base64
+import copy
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import sbtool
+import server
+import subscription_templates
+
+
+class SettingsHTTPTests(unittest.TestCase):
+    SID = "abcd1234"
+    NODE_TOKEN = "a" * 64
+    SUB_TOKEN = "test-subscription-token"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = tmp.name
+        self.addCleanup(patch.stopall)
+        patch.object(server, "BASE", tmp.name).start()
+        patch.object(server, "_BUNDLE_CACHE", {}).start()
+        patch.object(server, "_KEY_CACHE", {"at": 0.0, "key": None}).start()
+        paths = sbtool.paths(self.base)
+        sbtool.save_json(paths["settings"], {
+            "admin_pass_hash": sbtool.hash_password("a-strong-test-password"),
+            "panel_secret": "unit-test-secret",
+        })
+        user = self.user_record()
+        sbtool.save_users(self.base, {"alice": user})
+        sbtool.save_servers(self.base, {self.SID: {
+            "name": "selector", "token_hash": sbtool.hash_server_token(self.NODE_TOKEN),
+            "port": 443, "ip_mode": "ipv4", "cert_mode": "selfip",
+            "reported_ipv4": "192.0.2.10",
+        }})
+        s = sbtool.get_settings(self.base)
+        self.admin = server.make_token("admin", "admin", server.admin_ver(s))
+        self.user = server.make_token("user", "alice", server.user_ver(user))
+        self.sub = "/sub/" + self.SUB_TOKEN
+        self.httpd = server.LimitedHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(self.httpd.server_close)
+        t = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(self.httpd.shutdown)
+
+    def user_record(self):
+        return {"password": "test-proxy-password", "token": self.SUB_TOKEN,
+                "panel_password_hash": sbtool.hash_password("test-user-password")}
+
+    def request(self, method, path, *, token=None, body=None, headers=None):
+        headers = dict(headers or {})
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body)
+        conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+        try:
+            conn.request(method, path, body, headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def save_settings(self, **values):
+        return self.request("PUT", "/api/settings", body=values, token=self.admin)
+
+    def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
+        self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)
+        for query in ("", "?type=singbox", "?type=mihomo", "?format=raw", "?type=v2ray"):
+            for ua in (None, "unknown", "agent mihomo/1.0", "ExactlyThis/1"):
+                headers = {"Accept": "text/html"}
+                if ua is not None:
+                    headers["User-Agent"] = ua
+                status, h, body = self.request("GET", self.sub + query, headers=headers)
+                self.assertEqual(status, 403)
+                self.assertEqual(h["Cache-Control"], "no-store")
+                self.assertEqual(h["Vary"], "User-Agent, Accept")
+                self.assertNotIn("test-proxy-password", body)
+        for path, suffix in ((self.sub + "?type=singbox", "json"),
+                              (self.sub + "?type=mihomo", "yaml"),
+                              (self.sub + "?format=raw", "plain")):
+            status, h, _ = self.request("GET", path, headers={"User-Agent": "MiHoMo/1.0"})
+            self.assertEqual(status, 200)
+            self.assertIn(suffix, h["Content-Type"])
+            self.assertEqual(h["Cache-Control"], "no-store")
+        self.assertEqual(self.request("GET", self.sub, headers={"User-Agent": "exactlythis"})[0], 200)
+        self.assertEqual(self.request("HEAD", self.sub)[0], 403)
+        self.assertEqual(self.request("HEAD", self.sub, headers={"User-Agent": "ExactlyThis"})[::2], (200, ""))
+        for path, token in (("/", None), ("/api/meta", None), ("/api/me", self.user),
+                            ("/api/settings", self.admin), ("/agent/config", self.NODE_TOKEN)):
+            self.assertEqual(self.request("GET", path, token=token)[0], 200)
+        self.assertEqual(self.request("GET", "/sub/invalid", headers={"User-Agent": "ExactlyThis"})[0], 404)
+
+    def test_user_agent_works_on_custom_route_and_can_be_cleared(self):
+        self.assertEqual(self.save_settings(sub_path="feed", sub_user_agents=["sing-box/*"])[0], 200)
+        new_path = "/feed/" + self.SUB_TOKEN
+        self.assertEqual(self.request("GET", new_path)[0], 403)
+        self.assertEqual(self.request("GET", new_path, headers={"User-Agent": "sing-box/1.14"})[0], 200)
+        self.assertEqual(self.save_settings(sub_user_agents=[])[0], 200)
+        status, headers, body = self.request("GET", new_path, headers={"Accept": "text/html"})
+        self.assertEqual(status, 200)
+        self.assertIn("<!DOCTYPE html>", body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+
+    def test_templates_admin_only_save_render_persist_and_reset(self):
+        for kind in ("singbox", "mihomo"):
+            api = "/api/settings/templates/" + kind
+            for method in ("GET", "PUT"):
+                body = {"template": None} if method == "PUT" else None
+                self.assertEqual(self.request(method, api, body=body)[0], 401)
+                self.assertEqual(self.request(method, api, token=self.user, body=body)[0], 403)
+            default = json.loads(self.request("GET", api, token=self.admin)[2])
+            self.assertFalse(default["custom"])
+            template = default["template"]
+            if kind == "singbox":
+                template["log"]["level"] = "warn"
+            else:
+                template["log-level"] = "debug"
+            path = self.sub + "?type=" + kind
+            self.assertEqual(self.request("PUT", api, token=self.admin, body={"template": template})[0], 200)
+            stored = json.loads(self.request("GET", api, token=self.admin)[2])
+            self.assertTrue(stored["custom"])
+            self.assertEqual(stored["template"], template)
+            rendered = self.request("GET", path)[2]
+            self.assertIn("test-proxy-password", rendered)
+            self.assertNotIn("${KSING_", rendered)
+            if kind == "singbox":
+                cfg = json.loads(rendered)
+                real = next(x for x in cfg["outbounds"] if x["type"] == "anytls")
+                self.assertNotEqual(real["tag"], "selector")
+                self.assertIn(real["tag"], cfg["outbounds"][1]["outbounds"])
+                self.assertEqual(cfg["log"]["level"], "warn")
+            else:
+                self.assertIn('log-level: "debug"', rendered)
+                self.assertIn("proxies:\n", rendered)
+            self.assertEqual(self.request("PUT", api, token=self.admin, body={"template": None})[0], 200)
+            self.assertFalse(json.loads(self.request("GET", api, token=self.admin)[2])["custom"])
+        cfg = json.loads(self.request("GET", self.sub + "?type=singbox")[2])
+        self.assertEqual(cfg["log"]["level"], "info")
+
+    def test_invalid_updates_do_not_overwrite_settings(self):
+        self.assertEqual(self.save_settings(sub_user_agents=["before"])[0], 200)
+        for value in ("curl", ["*"], ["bad*rule"], ["newline\n"], ["x"] * 33):
+            self.assertEqual(self.save_settings(sub_user_agents=value)[0], 400)
+        for values in ({"node_padding_scheme": ["1=2-3"]}, {"node_padding_scheme": ["stop=2", "1=1-90000"]},
+                       {"node_tcp_keep_alive": "20"}, {"node_tcp_keep_alive_interval": -1},
+                       {"node_heartbeat_interval": True}, {"node_heartbeat_interval": 61}):
+            self.assertEqual(self.save_settings(**values)[0], 400)
+        api = "/api/settings/templates/singbox"
+        for cfg in ({}, {"outbounds": ["${KSING_NODES}", "${KSING_NODES}"]},
+                    {"outbounds": ["${KSING_NODES}"], "unrelated": ["${KSING_ALL_TAGS}"]},
+                    {"outbounds": ["${KSING_NODES}"], "long": "x" * 132000}):
+            self.assertEqual(self.request("PUT", api, token=self.admin, body={"template": cfg})[0], 400)
+        st = json.loads(self.request("GET", "/api/settings", token=self.admin)[2])
+        self.assertEqual(st["sub_user_agents"], ["before"])
+        self.assertEqual(st["node_padding_scheme"], [])
+
+    def test_node_defaults_change_the_bundle_but_heartbeat_alone_does_not(self):
+        api = "/agent/config"
+        self.assertEqual(self.request("GET", api)[0], 401)
+        old = json.loads(self.request("GET", api, token=self.NODE_TOKEN)[2])
+        self.assertEqual(old["config"]["inbounds"][0]["padding_scheme"], sbtool.PADDING_SCHEME)
+        self.assertEqual(old["heartbeat_interval"], 10)
+        self.assertEqual(self.save_settings(node_heartbeat_interval=20)[0], 200)
+        same = json.loads(self.request("GET", api + "?hash=" + old["hash"], token=self.NODE_TOKEN)[2])
+        self.assertTrue(same["unchanged"])
+        self.assertEqual(same["heartbeat_interval"], 20)
+        padding = ["stop=3", "1=25-45", "2=100-140,c,160-180"]
+        self.assertEqual(self.save_settings(node_padding_scheme=padding, node_tcp_keep_alive=35,
+                                            node_tcp_keep_alive_interval=12)[0], 200)
+        new = json.loads(self.request("GET", api, token=self.NODE_TOKEN)[2])
+        inbound = new["config"]["inbounds"][0]
+        self.assertNotEqual(new["hash"], old["hash"])
+        self.assertEqual(inbound["padding_scheme"], padding)
+        self.assertEqual((inbound["tcp_keep_alive"], inbound["tcp_keep_alive_interval"]), ("35s", "12s"))
+
+    def test_raw_and_legacy_subscription_still_work(self):
+        status, _, body = self.request("GET", self.sub)
+        self.assertEqual(status, 200)
+        plain = base64.b64decode(body).decode("utf-8")
+        self.assertIn("anytls://test-proxy-password@", plain)
+        self.assertEqual(self.request("GET", self.sub + "?format=raw")[2], plain)
+
+    def test_sessions_revoke_on_account_recreation(self):
+        self.assertEqual(self.request("GET", "/api/me", token=self.user)[0], 200)
+        self.assertEqual(self.request("DELETE", "/api/users/alice", token=self.admin)[0], 200)
+        sbtool.save_users(self.base, {"alice": self.user_record()})
+        self.assertEqual(self.request("GET", "/api/me", token=self.user)[0], 401)
+
+    def test_old_admin_token_disallowed_after_credential_change(self):
+        status, _, body = self.request("POST", "/api/settings/admin", token=self.admin,
+                                       body={"old_password": "a-strong-test-password", "new_username": "new-admin"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("GET", "/api/settings", token=self.admin)[0], 401)
+        self.assertEqual(self.request("GET", "/api/settings", token=json.loads(body)["token"])[0], 200)
+
+    def test_config_pull_checks_for_revocation_before_reply(self):
+        def revoke(_sid):
+            nodes = sbtool.load_servers(self.base)
+            nodes[self.SID]["enabled"] = False
+            sbtool.save_servers(self.base, nodes)
+            return "before"
+
+        with patch.object(server, "desired_hash", side_effect=revoke):
+            status, headers, body = self.request("GET", "/agent/config?hash=before", token=self.NODE_TOKEN)
+        self.assertEqual(status, 403)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("test-proxy-password", body)
+
+    def test_static_root_ignores_symlink_outside_dist(self):
+        with tempfile.TemporaryDirectory(dir=self.base) as web:
+            root = Path(web)
+            (root / "index.html").write_text("public test index", encoding="utf-8")
+            (root / "link.json").symlink_to(sbtool.paths(self.base)["settings"])
+            with patch.object(server, "WEB_DIST", root):
+                self.assertEqual(self.request("GET", "/link.json")[2], "public test index")
+
+    def test_get_rejects_unsupported_body_framing(self):
+        status, headers, _ = self.request("GET", "/api/meta", headers={"Content-Length": "1"}, body="x")
+        self.assertEqual(status, 400)
+        self.assertEqual(headers["Connection"], "close")
+        self.assertEqual(self.request("GET", "/api/meta", headers={"Transfer-Encoding": "chunked"})[0], 400)
+
+
+class RendererTests(unittest.TestCase):
+    def test_no_usable_nodes_uses_builtin_status_only(self):
+        status_node = {"name": "status", "server": "127.0.0.1", "port": 1, "socks": True}
+        for kind, default in subscription_templates.DEFAULTS.items():
+            subscription_templates.validate(kind, default)
+            cfg = copy.deepcopy(default)
+            cfg["test-custom"] = "custom content"
+            status = subscription_templates.render(kind, [status_node], cfg)
+            self.assertNotIn("custom content", status)
+            self.assertNotIn("raw.githubusercontent.com", status)
+            self.assertIn("status", status)
+
+    def test_agent_consumes_heartbeat_even_when_core_hash_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as base:
+            cfg = Path(base, "agent.json")
+            cfg.write_text(json.dumps({"panel": "https://example.invalid", "token": "fake"}))
+            spec = importlib.util.spec_from_file_location("_agent_under_test", Path(server.ROOT, "agent.py"))
+            agent = importlib.util.module_from_spec(spec)
+            with patch("builtins.open", side_effect=lambda file, *a, **kw: real_open(
+                    cfg if os.fspath(file).endswith("/agent.json") else file, *a, **kw)), \
+                    patch("os.path.exists", side_effect=lambda path: str(path).endswith("/agent.json")):
+                spec.loader.exec_module(agent)
+            with patch.object(agent, "api_json", return_value={"unchanged": True, "heartbeat_interval": 37}), \
+                    patch.object(agent, "self_update"), patch.object(agent, "restart_singbox") as restart:
+                self.assertFalse(agent.pull_config({"hash": "test"}))
+                self.assertEqual(agent._report_interval, 37)
+                restart.assert_not_called()
+            agent.apply_agent_settings({"heartbeat_interval": -1})
+            self.assertEqual(agent._report_interval, 37)
+
+
+real_open = open

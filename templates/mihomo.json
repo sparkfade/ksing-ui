@@ -1,0 +1,71 @@
+{
+  "mixed-port": 7890,
+  "allow-lan": false,
+  "mode": "rule",
+  "log-level": "warning",
+  "external-controller": "127.0.0.1:9090",
+  "sniffer": {
+    "enable": true,
+    "parse-pure-ip": true,
+    "override-destination": false,
+    "sniff": {
+      "HTTP": {"ports": [80, "8080-8880"]},
+      "TLS": {"ports": [443, 8443]},
+      "QUIC": {"ports": [443, 8443]}
+    }
+  },
+  "tun": {
+    "enable": true,
+    "stack": "mixed",
+    "auto-route": true,
+    "auto-detect-interface": true,
+    "strict-route": true,
+    "dns-hijack": ["any:53", "tcp://any:53"]
+  },
+  "dns": {
+    "enable": true,
+    "listen": "127.0.0.1:1053",
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-ttl": 1,
+    "fake-ip-filter": ["*.lan", "*.local", "localhost.*"],
+    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+    "nameserver": ["https://1.1.1.1/dns-query#节点选择", "https://8.8.8.8/dns-query#节点选择"],
+    "proxy-server-nameserver": ["https://223.6.6.6/dns-query"],
+    "direct-nameserver": ["https://223.6.6.6/dns-query", "https://119.29.29.29/dns-query"],
+    "respect-rules": true
+  },
+  "proxies": ["${KSING_NODES}"],
+  "proxy-groups": [
+    {"name": "节点选择", "type": "select", "proxies": ["自动选择", "${KSING_ALL_TAGS}"]},
+    {"name": "自动选择", "type": "url-test", "url": "http://www.gstatic.com/generate_204",
+     "interval": 300, "proxies": ["${KSING_REAL_TAGS}"]}
+  ],
+  "rule-providers": {
+    "cn-site": {"type": "http", "behavior": "domain", "format": "mrs", "proxy": "节点选择",
+                "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs",
+                "path": "./rules/ksing-cn-site.mrs", "interval": 86400},
+    "gfw-site": {"type": "http", "behavior": "domain", "format": "mrs", "proxy": "节点选择",
+                 "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.mrs",
+                 "path": "./rules/ksing-gfw-site.mrs", "interval": 86400},
+    "cn-ip": {"type": "http", "behavior": "ipcidr", "format": "mrs", "proxy": "节点选择",
+              "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs",
+              "path": "./rules/ksing-cn-ip.mrs", "interval": 86400}
+  },
+  "rules": [
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+    "RULE-SET,cn-site,DIRECT",
+    "RULE-SET,gfw-site,节点选择",
+    "RULE-SET,cn-ip,DIRECT",
+    "MATCH,节点选择"
+  ]
+}

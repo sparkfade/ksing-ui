@@ -39,7 +39,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
 if not os.path.exists(CFG_PATH):
@@ -59,6 +59,7 @@ CA = _C.get("ca", os.path.join(DIR, "panel-ca.pem"))
 STATS = _C.get("stats", "127.0.0.1:18899")
 PULL_INTERVAL = int(_C.get("pull_interval", 30))
 PUSH_INTERVAL = int(_C.get("push_interval", 10))
+_report_interval = PUSH_INTERVAL
 STATE_PATH = os.path.join(DIR, "agent-state.json")
 PENDING_PATH = os.path.join(DIR, "agent-pending.json")  # 未获面板确认的流量增量与目标累计值
 BASELINE_PATH = os.path.join(DIR, "agent-baseline.json")  # 面板已确认的 core 累计计数器基线
@@ -696,10 +697,18 @@ def self_update(resp):
         log("agent 自更新失败: %s" % e)
 
 
+def apply_agent_settings(resp):
+    global _report_interval
+    interval = resp.get("heartbeat_interval")
+    if type(interval) is int and 5 <= interval <= 60:
+        _report_interval = interval
+
+
 def pull_config(state, wait=0):
     cur = state.get("hash", "")
     resp = api_json("GET", "/agent/config?hash=%s&wait=%d" % (cur, wait), timeout=wait + 45)
     self_update(resp)
+    apply_agent_settings(resp)  # 独立于 core 配置；心跳调整不需要重启 sing-box
     if resp.get("unchanged"):
         return False
     sync_rulesets(resp.get("rulesets", []))
@@ -1008,7 +1017,8 @@ def main():
         report(state)
         return
     threading.Thread(target=pull_loop, args=(state,), daemon=True).start()
-    next_push = time.time() + 20  # 等 sing-box 就绪
+    first_push_at = time.monotonic() + 20  # 等 sing-box 就绪
+    last_push = None
     next_check = 0.0
     while True:
         now = time.time()
@@ -1030,14 +1040,15 @@ def main():
         except Exception as e:  # noqa: BLE001
             log("存活检查失败: %s" % e)
             next_check = now + 30
-        try:
-            if now >= next_push:
+        push_now = time.monotonic()
+        if push_now >= (first_push_at if last_push is None else last_push + _report_interval):
+            try:
                 report(state)
-                next_push = now + PUSH_INTERVAL
-        except Exception as e:  # noqa: BLE001
-            LAST_ERROR[0] = str(e)[:300]
-            log("上报失败: %s" % e)
-            next_push = now + PUSH_INTERVAL
+            except Exception as e:  # noqa: BLE001
+                LAST_ERROR[0] = str(e)[:300]
+                log("上报失败: %s" % e)
+            finally:
+                last_push = push_now
         time.sleep(2)
 
 

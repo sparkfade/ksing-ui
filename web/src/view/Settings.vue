@@ -4,13 +4,13 @@
       <h2>设置</h2>
       <div class="spacer"></div>
       <Button small @click="load" :loading="loading">重置</Button>
-      <Button variant="primary" :loading="saving" :disabled="loading" @click="save">保存设置</Button>
+      <Button variant="primary" :loading="saving" :disabled="loading || !loaded" @click="save">保存设置</Button>
     </div>
     <p class="page-sub">设置变更保存后自动下发到相关节点；面板监听与端口修改需重启面板进程生效。</p>
 
     <Spinner v-if="loading" />
 
-    <template v-else>
+    <template v-else-if="loaded">
       <div class="card">
         <h3 class="card-title">代理服务</h3>
         <div class="form-grid">
@@ -29,6 +29,21 @@
       </div>
 
       <div class="card">
+        <h3 class="card-title">节点默认配置</h3>
+        <div class="form-grid">
+          <Input v-model="paddingText" textarea :rows="6" label="AnyTLS Padding"
+            :placeholder="defaultPadding"
+            hint="一行一项，留空恢复内置；修改后下发到所有节点" />
+          <Input v-model.number="form.node_tcp_keep_alive" label="TCP 保活等待（秒）"
+            type="number" :min="0" :max="3600" hint="0 = 使用内核默认" />
+          <Input v-model.number="form.node_tcp_keep_alive_interval" label="TCP 保活探测间隔（秒）"
+            type="number" :min="0" :max="3600" hint="0 = 使用内核默认" />
+          <Input v-model.number="form.node_heartbeat_interval" label="Agent 心跳间隔（秒）"
+            type="number" :min="5" :max="60" hint="状态与流量上报间隔，不重启 sing-box" />
+        </div>
+      </div>
+
+      <div class="card">
         <h3 class="card-title">面板服务</h3>
         <div class="form-grid">
           <Input v-model="form.panel_listen" label="监听地址" hint=":: 全地址 / 127.0.0.1 仅本机" placeholder=":: / 127.0.0.1" />
@@ -42,10 +57,26 @@
           <Input v-model="form.sub_host" label="订阅主机 (域名/IP)" hint="留空则跟随浏览器访问地址 (反代友好)；可带端口，如 sub.example.com:8443" placeholder="sub.example.com:8443" />
           <Input v-model.number="form.sub_port" label="订阅端口" hint="0 = 跟随订阅地址或请求端口；反代到 443 等场景填 443" type="number" placeholder="0" />
           <Input v-model="form.sub_path" label="订阅路径" hint="默认 sub；修改后旧订阅地址立即失效" placeholder="sub" />
+          <Input v-model="subUserAgentsText" textarea :rows="4" label="订阅 User-Agent 白名单"
+            hint="每行一条，不区分大小写；精确匹配，或以 * 结尾进行前缀匹配。留空不过滤。"
+            :placeholder="'sing-box/*\nmihomo/*\nv2rayN*'" />
         </div>
         <p class="card-note muted">
-          订阅地址泄露时可配合「我的-重置订阅链接」或用户页的「重置订阅」快速换发。
+          启用后，缺少或不匹配 User-Agent 的订阅请求返回 403（含浏览器订阅落地页）。主面板不受影响。
+          UA 可伪造，订阅地址泄露时请重置链接。
         </p>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">订阅默认模板</h3>
+        <p class="card-note muted">
+          <code v-pre>${KSING_NODES}</code> 插入用户的节点；
+          分组列表用 <code v-pre>${KSING_ALL_TAGS}</code> 引用全部节点，
+          或用 <code v-pre>${KSING_REAL_TAGS}</code> 仅引用可用节点。
+          无可用节点时仍使用内置状态配置。模板在这里单独保存。
+        </p>
+        <SubscriptionTemplateEditor kind="singbox" title="sing-box" />
+        <SubscriptionTemplateEditor kind="mihomo" title="mihomo" />
       </div>
 
       <div class="card">
@@ -93,6 +124,7 @@
         </div>
       </div>
     </template>
+    <p v-else class="muted">无法读取设置。请重试，避免覆盖现有配置。</p>
   </div>
 </template>
 
@@ -103,6 +135,7 @@ import Input from '@/component/ui/Input.vue'
 import Select from '@/component/ui/Select.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import Toggle from '@/component/ui/Toggle.vue'
+import SubscriptionTemplateEditor from '@/component/widget/SubscriptionTemplateEditor.vue'
 import { get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
 import { toast } from '@/util/toast'
@@ -110,6 +143,7 @@ import { auth, login } from '@/util/auth'
 import { LOG_LEVELS, type NodeInfo, type Settings } from '@/types'
 
 const loading = ref(true)
+const loaded = ref(false)
 const saving = ref(false)
 const savingAdmin = ref(false)
 const nodeTags = ref<string[]>([])
@@ -127,12 +161,18 @@ const form = reactive({
   sub_host: '',
   sub_path: 'sub',
   sub_port: 0,
+  node_tcp_keep_alive: 0,
+  node_tcp_keep_alive_interval: 0,
+  node_heartbeat_interval: 10,
   cf_account_id: '',
   cf_zone_id: '',
 })
 const cfToken = ref('')
 const cfTokenSet = ref(false)
 const cfTesting = ref(false)
+const paddingText = ref('')
+const defaultPadding = ref('')
+const subUserAgentsText = ref('')
 
 const adminForm = reactive({
   old_password: '',
@@ -148,6 +188,7 @@ const finalOptions = computed(() => [
 
 async function load() {
   loading.value = true
+  loaded.value = false
   try {
     const [s, nd] = await Promise.all([
       get<Settings>('/api/settings'),
@@ -166,14 +207,21 @@ async function load() {
       sub_host: subHost,
       sub_path: s.sub_path || 'sub',
       sub_port: s.sub_port ?? 0,
+      node_tcp_keep_alive: s.node_tcp_keep_alive ?? 0,
+      node_tcp_keep_alive_interval: s.node_tcp_keep_alive_interval ?? 0,
+      node_heartbeat_interval: s.node_heartbeat_interval ?? 10,
       cf_account_id: s.cf_account_id || '',
       cf_zone_id: s.cf_zone_id || '',
     })
+    paddingText.value = (s.node_padding_scheme || []).join('\n')
+    defaultPadding.value = (s.default_node_padding_scheme || []).join('\n')
+    subUserAgentsText.value = (s.sub_user_agents || []).join('\n')
     cfTokenSet.value = !!s.cf_token_set
     cfToken.value = ''
     adminUser.value = s.admin_user
     adminForm.new_username = s.admin_user
     nodeTags.value = Object.keys(nd).sort()
+    loaded.value = true
   } catch (e) {
     toast((e as Error).message, 'error')
   } finally {
@@ -191,6 +239,11 @@ async function save() {
       sub_host: subHost,
       panel_port: Number(form.panel_port),
       sub_port: Number(form.sub_port) || 0,
+      node_padding_scheme: lines(paddingText.value),
+      sub_user_agents: lines(subUserAgentsText.value),
+      node_tcp_keep_alive: Number(form.node_tcp_keep_alive),
+      node_tcp_keep_alive_interval: Number(form.node_tcp_keep_alive_interval),
+      node_heartbeat_interval: Number(form.node_heartbeat_interval),
     }
     if (cfToken.value.trim()) body.cf_api_token = cfToken.value.trim() // 只写不回显: 空 = 不修改
     await put('/api/settings', body)
@@ -204,6 +257,10 @@ async function save() {
   } finally {
     saving.value = false
   }
+}
+
+function lines(value: string) {
+  return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
 }
 
 async function testCfToken() {

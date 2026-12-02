@@ -48,7 +48,7 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 VERSION = "1.0.0"
 
-# config.json 示例中给定的 AnyTLS padding scheme, 固定使用
+# AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
     "stop=6",
     "1=250-650",
@@ -223,6 +223,10 @@ DEFAULT_SETTINGS = {
     "private_action": "reject",  # 私网 IP 目的地: reject / direct / off
     "auto_detect_interface": True,  # 绑定默认网卡防回环; 若本机 DNS 在 tailscale 等虚拟网卡后需关闭
     "log_level": "info",
+    "node_padding_scheme": [],
+    "node_tcp_keep_alive": 0,           # 秒；0 使用核心默认
+    "node_tcp_keep_alive_interval": 0,  # 秒；0 使用核心默认
+    "node_heartbeat_interval": 10,      # agent 流量与状态上报间隔（秒）
     # ---- ksing-ui 面板 ----
     "panel_listen": "::",      # 面板监听地址
     "panel_port": 8080,        # 面板端口
@@ -236,6 +240,7 @@ DEFAULT_SETTINGS = {
     "sub_host": "",            # 订阅地址的主机 (域名或 IP, 可带 :端口; 空=跟随请求 Host)
     "sub_port": 0,             # 订阅地址的端口 (0=跟随 sub_host 或请求; 反代到 443 时很有用)
     "sub_path": "sub",         # 订阅路径 (如 sub → /sub/<token>; 改后旧订阅地址失效)
+    "sub_user_agents": [],     # 仅订阅链接；空列表不限
     # ---- Cloudflare DNS 自动管理 (只存中控, 节点不接触) ----
     "cf_api_token": "",        # CF API Token (需 Zone.DNS Edit 权限); 接口只写不回显
     "cf_account_id": "",       # 可选: 账号级 Token (cfat_) 的 Account ID, 用于 tokens/verify
@@ -246,6 +251,47 @@ def get_settings(base):
     s = dict(DEFAULT_SETTINGS)
     s.update(load_json_strict(paths(base)["settings"], {}))
     return s
+
+
+def validate_padding_scheme(lines):
+    """检查核心会忽略的错误字段，及可能导致过大数据包的计数和尺寸。"""
+    if not isinstance(lines, list) or len(lines) > 64:
+        raise ValueError("Padding 需为列表，最多 64 行")
+    if not lines:
+        return []
+    fields = {}
+    for line in lines:
+        if not isinstance(line, str) or len(line) > 256:
+            raise ValueError("Padding 每行必须为不超过 256 个字符的文本")
+        key, sep, value = line.strip().partition("=")
+        if not sep or not re.fullmatch(r"stop|0|[1-9][0-9]{0,2}", key) or key in fields:
+            raise ValueError("Padding 每行需为唯一的 stop 或包序号，例如 2=280-650,c,130-450")
+        fields[key] = value
+    stop = fields.get("stop", "")
+    if not re.fullmatch(r"[0-9]{1,3}", stop) or not 0 <= int(stop) <= 256:
+        raise ValueError("Padding 需要 stop=0 至 stop=256")
+    for key, value in fields.items():
+        if key == "stop":
+            continue
+        if int(key) >= int(stop):
+            raise ValueError("Padding 包序号必须小于 stop")
+        items = value.split(",")
+        for index, item in enumerate(items):
+            if item == "c" and 0 < index < len(items) - 1:
+                continue
+            m = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5})", item)
+            if not m or not 1 <= int(m[1]) <= int(m[2]) <= 65535:
+                raise ValueError("Padding 范围需为 1–65535 字节，c 只能放在范围之间")
+    return ["%s=%s" % (key, value) for key, value in fields.items()]
+
+
+def anytls_inbound_defaults(settings):
+    result = {"padding_scheme": settings["node_padding_scheme"] or PADDING_SCHEME}
+    for key in ("tcp_keep_alive", "tcp_keep_alive_interval"):
+        seconds = settings["node_" + key]
+        if seconds:
+            result[key] = "%ds" % seconds
+    return result
 
 # ---------------------------------------------------------------- update
 
@@ -1715,7 +1761,7 @@ def build_server_config(base, sid):
                 "type": "anytls", "tag": "anytls-in",
                 "listen": "::", "listen_port": srv["port"],
                 "users": [{"name": n, "password": u["password"]} for n, u in sorted(users.items())],
-                "padding_scheme": PADDING_SCHEME,
+                **anytls_inbound_defaults(s),
                 "tls": tls,
             }
         ],
@@ -2144,7 +2190,7 @@ def build_config(base):
                 "type": "anytls", "tag": "anytls-in",
                 "listen": s["listen"], "listen_port": s["port"],
                 "users": [{"name": n, "password": u["password"]} for n, u in users.items()],
-                "padding_scheme": PADDING_SCHEME,
+                **anytls_inbound_defaults(s),
                 "tls": {
                     "enabled": True,
                     "certificate_path": s["cert"],
