@@ -18,7 +18,7 @@
         <Button small variant="primary" @click="openAdd">添加第一个用户</Button>
       </Empty>
       <Empty v-else-if="!filteredUsers.length" text="没有符合条件的用户" />
-      <div v-else class="table-wrap">
+      <div v-else class="table-wrap user-table">
         <table class="tbl">
           <thead>
             <tr>
@@ -31,10 +31,12 @@
               <th style="width: 330px">操作</th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="u in filteredUsers" :key="u.name" class="user-row" @click="openDetail(u.name)">
+          <tbody v-for="u in filteredUsers" :key="u.name">
+            <tr class="user-row" @click="toggleDetail(u.name)">
               <td>
-                <button type="button" class="user-name" :aria-label="`查看 ${u.name} 的用量与连接`" @click.stop="openDetail(u.name)">{{ u.name }} ›</button>
+                <button type="button" class="user-name" :aria-label="`查看 ${u.name} 的用量与连接`"
+                  :aria-expanded="detailName === u.name" :aria-controls="detailName === u.name ? `usage-${u.name}` : undefined"
+                  @click.stop="toggleDetail(u.name)">{{ u.name }} <span aria-hidden="true">{{ detailName === u.name ? '▾' : '▸' }}</span></button>
                 <div v-if="u.email" class="muted meta-line note-clip" :title="u.email">{{ u.email }}</div>
                 <div v-if="u.note" class="faint meta-line note-clip" :title="u.note">{{ u.note }}</div>
               </td>
@@ -61,14 +63,18 @@
                 </div>
               </td>
             </tr>
+            <tr v-if="detailName === u.name" class="usage-row">
+              <td colspan="7">
+                <section :id="`usage-${u.name}`" class="inline-usage" :aria-label="`用量与连接 · ${u.name}`">
+                  <h3>用量与连接 · {{ u.name }}</h3>
+                  <UserUsagePanel :name="u.name" />
+                </section>
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>
     </div>
-
-    <Drawer v-model:visible="detailVisible" :title="`用量与连接 · ${detailName}`" width="620px">
-      <UserUsagePanel v-if="detailVisible" :key="detailName" :name="detailName" />
-    </Drawer>
 
     <!-- 添加用户 -->
     <Drawer v-model:visible="addVisible" title="添加用户">
@@ -260,10 +266,8 @@ const filteredUsers = computed(() => {
     && [u.name, u.email, u.note].some(v => (v || '').toLowerCase().includes(q)))
 })
 const detailName = ref('')
-const detailVisible = ref(false)
-function openDetail(name: string) {
-  detailName.value = name
-  detailVisible.value = true
+function toggleDetail(name: string) {
+  detailName.value = detailName.value === name ? '' : name
 }
 const statusStale = ref(false)
 const loading = ref(true)
@@ -686,6 +690,11 @@ onUnmounted(() => {
 .user-filters { align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
 .user-filters > span { padding-bottom: 8px; font-size: 12px; }
 .user-row { cursor: pointer; }
+.user-table { container-type: inline-size; }
+.user-table > table > tbody + tbody { border-top: 1px solid var(--c-border); }
+.usage-row > td { white-space: normal; background: var(--c-inset); }
+.inline-usage { max-width: min(100%, calc(100cqi - 24px)); position: sticky; left: 0; }
+.inline-usage h3 { margin: 4px 0 12px; font-size: 16px; }
 .user-name { font: inherit; font-weight: 650; color: var(--c-primary); border: 0; background: transparent; padding: 4px 0; cursor: pointer; }
 .user-name:hover { text-decoration: underline; }
 .use {

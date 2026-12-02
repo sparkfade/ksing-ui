@@ -52,6 +52,8 @@ export interface UserUsage {
   as_of: number
   traffic: TrafficStat
   lifetime: TrafficStat
+  actual: TrafficStat | null
+  actual_lifetime: TrafficStat
   traffic_limit: number
   reset_day: number
   expire_at: number

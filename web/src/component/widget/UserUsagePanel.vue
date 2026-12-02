@@ -13,15 +13,32 @@
       <h4>本周期计费用量</h4>
       <div class="amount"><strong>{{ fmtBytes(used) }}</strong> / {{ data.traffic_limit ? fmtBytes(data.traffic_limit) : '不限量' }}</div>
       <div v-if="data.traffic_limit" class="meter"><i :style="{ width: pct + '%' }"></i></div>
-      <div class="metrics">
-        <div>上传<strong>{{ fmtBytes(data.traffic.up) }}</strong></div>
-        <div>下载<strong>{{ fmtBytes(data.traffic.down) }}</strong></div>
-        <div>剩余额度<strong>{{ data.traffic_limit ? fmtBytes(Math.max(0, data.traffic_limit - used)) : '不限量' }}</strong></div>
-      </div>
+      <p>剩余额度：<strong>{{ data.traffic_limit ? fmtBytes(Math.max(0, data.traffic_limit - used)) : '不限量' }}</strong></p>
       <p class="muted">按节点倍率计费 · {{ data.reset_day ? `每月 ${data.reset_day} 日重置` : '不自动重置' }}
         <template v-if="data.since"> · 上次重置 {{ fmtTime(data.since) }}</template>
       </p>
       <p class="muted">到期时间：{{ data.expire_at ? fmtTime(data.expire_at) : '永久有效' }}</p>
+    </section>
+
+    <section aria-label="流量消耗明细">
+      <div class="row wrap">
+        <h4 class="detail-heading">流量消耗明细</h4>
+        <div class="spacer"></div>
+        <div class="row" role="group" aria-label="统计范围">
+          <Button small :aria-pressed="scope === 'period'" :variant="scope === 'period' ? 'primary' : 'default'"
+            @click="selection = 'period'">本周期</Button>
+          <Button small :aria-pressed="scope === 'lifetime'" :variant="scope === 'lifetime' ? 'primary' : 'default'"
+            @click="selection = 'lifetime'">历史累计</Button>
+        </div>
+      </div>
+      <dl v-for="row in breakdown" :key="row.label" class="metrics">
+        <div v-for="item in row.items" :key="item.label">
+          <dt>{{ row.label }}{{ item.label }}</dt>
+          <dd>{{ item.bytes === undefined ? '—' : fmtBytes(item.bytes) }}</dd>
+        </div>
+      </dl>
+      <p class="muted">实际为节点原始传输量；计费按每次上报时的倍率计算。消耗 = 上行 + 下行。</p>
+      <p v-if="scope === 'period' && data.actual === null" class="muted">上次重置未记录实际流量的起始值，下次重置后可查看完整周期数据。</p>
     </section>
 
     <section>
@@ -46,9 +63,6 @@
         </table>
       </div>
       <p v-else class="muted">暂无流量记录。</p>
-      <p class="lifetime">历史累计计费 <strong>{{ fmtBytes(data.lifetime.up + data.lifetime.down) }}</strong>
-        <small>↑ {{ fmtBytes(data.lifetime.up) }}　↓ {{ fmtBytes(data.lifetime.down) }}</small>
-      </p>
     </section>
   </template>
 </template>
@@ -61,12 +75,27 @@ import Spinner from '@/component/ui/Spinner.vue'
 import { fmtBytes, fmtTime } from '@/util/format'
 import { ApiError, get } from '@/util/request'
 import { statusLabels } from '@/util/userStatus'
-import type { UserUsage } from '@/types'
+import type { TrafficStat, UserUsage } from '@/types'
 
 const props = defineProps<{ name: string }>()
 const data = ref<UserUsage>()
 const error = ref('')
 const busy = ref(false)
+const selection = ref<'period' | 'lifetime'>()
+const scope = computed(() => selection.value ?? (data.value?.actual === null ? 'lifetime' : 'period'))
+function metrics(label: string, pair: TrafficStat | null) {
+  return { label, items: [
+    { label: '上行', bytes: pair?.up },
+    { label: '下行', bytes: pair?.down },
+    { label: '消耗', bytes: pair ? pair.up + pair.down : undefined },
+  ] }
+}
+const breakdown = computed(() => {
+  const u = data.value
+  if (!u) return []
+  const all = scope.value === 'lifetime'
+  return [metrics('实际', all ? u.actual_lifetime : u.actual), metrics('计费', all ? u.lifetime : u.traffic)]
+})
 const used = computed(() => (data.value?.traffic.up ?? 0) + (data.value?.traffic.down ?? 0))
 const pct = computed(() => Math.min(100, 100 * used.value / (data.value?.traffic_limit || 1)))
 let timer: ReturnType<typeof setInterval>
@@ -101,11 +130,12 @@ p { margin: 8px 0; font-size: 13px; }
 .usage-overview { border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 18px; background: var(--c-inset); }
 .amount { color: var(--c-text-dim); margin-bottom: 10px; }
 .amount strong { font-size: 27px; color: var(--c-text); }
-.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 16px 0; font-size: 12px; color: var(--c-text-dim); }
-.metrics strong { display: block; color: var(--c-text); font-size: 15px; margin-top: 4px; }
-.connected, .lifetime { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
+.detail-heading { margin: 0; }
+.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; padding: 10px; border: 1px solid var(--c-border); border-radius: var(--r-md); font-size: 12px; color: var(--c-text-dim); }
+.metrics dd { color: var(--c-text); font-weight: 650; font-size: 15px; margin: 4px 0 0; }
+.connected { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
 .connected { border-bottom: 1px dashed var(--c-border); }
-.connected code, .node-id, .lifetime small { color: var(--c-text-dim); }
+.connected code, .node-id { color: var(--c-text-dim); }
 .node-id { display: block; }
 .error { color: var(--c-red); }
 </style>

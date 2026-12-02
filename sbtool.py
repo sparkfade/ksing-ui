@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1867,9 +1867,21 @@ def _load_traffic_for_update(base):
     return t
 
 
+def actual_usage_total(t, name):
+    """原始字节始终按节点累计（包括已删除的节点），不受倍率或额度重置影响。"""
+    up = down = 0
+    for node in t["servers"].values():
+        pair = node.get("users", {}).get(name)
+        if pair:
+            up += pair["up"]
+            down += pair["down"]
+    return {"up": up, "down": down}
+
+
 def _reset_usage_offset(t, name, now):
     tot = t["users"].get(name, {})
-    t["offsets"][name] = {"up": tot.get("up", 0), "down": tot.get("down", 0), "since": now}
+    t["offsets"][name] = {"up": tot.get("up", 0), "down": tot.get("down", 0), "since": now,
+                          "actual": actual_usage_total(t, name)}
     t.get("remainders", {}).pop(name, None)  # 不把上一周期不足一字节的用量带入新周期
 
 

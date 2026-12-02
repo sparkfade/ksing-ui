@@ -51,6 +51,7 @@ class TrafficBillingTests(unittest.TestCase):
         sbtool.add_traffic(self.base, "discount", stats, "1", before)
         sbtool.add_traffic(self.base, "discount", stats, "2", after)
         self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 0, "down": 2})
+        self.assertEqual(sbtool.load_traffic(self.base)["offsets"]["alice"]["actual"], {"up": 3, "down": 7})
         sbtool.add_traffic(self.base, "discount", stats, "3", after + 10)
         self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 1, "down": 4})
         sbtool.reset_user_usage(self.base, "alice")

@@ -316,11 +316,16 @@ class SettingsHTTPTests(unittest.TestCase):
         servers[self.SID]["traffic_multiplier_pct"] = 200
         sbtool.save_servers(self.base, servers)
         self.presence_report(self.NODE_TOKEN, stats={"alice": [60, 40]}, online_users=["alice"])
+        first = read()
+        self.assertEqual(first["actual"], {"up": 60, "down": 40})
+        self.assertEqual(first["traffic"], {"up": 120, "down": 80})
         self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
         self.presence_report(tok, stats={"alice": [20, 10]}, online_users=["alice"])
         detail = read()
         self.assertEqual(detail["traffic"], {"up": 10, "down": 5})
         self.assertEqual(detail["lifetime"], {"up": 130, "down": 85})
+        self.assertEqual(detail["actual"], {"up": 20, "down": 10})
+        self.assertEqual(detail["actual_lifetime"], {"up": 80, "down": 50})
         self.assertEqual([(n["sid"], n["up"], n["down"]) for n in detail["nodes"]],
                          [(self.SID, 60, 40), (second, 20, 10)])
         self.assertEqual({n["sid"] for n in detail["connected"]}, {self.SID, second})
@@ -331,6 +336,21 @@ class SettingsHTTPTests(unittest.TestCase):
             self.assertEqual(read()["connected"], [])
         self.assertEqual(self.request("DELETE", f"/api/servers/{second}", token=self.admin)[0], 200)
         self.assertEqual(read()["nodes"][1]["name"], "已删除节点")
+        self.assertEqual(read()["actual_lifetime"], detail["actual_lifetime"])
+
+    def test_legacy_billing_offset_does_not_imply_actual_bytes(self):
+        t = {"users": {"alice": {"up": 120, "down": 80}},
+             "servers": {self.SID: {"users": {"alice": {"up": 60, "down": 40}}}},
+             "offsets": {"alice": {"up": 50, "down": 50, "since": 123}}}
+        sbtool.save_json(sbtool.paths(self.base)["traffic"], t)
+        def read():
+            return json.loads(self.request("GET", "/api/users/alice/usage", token=self.admin)[2])
+        detail = read()
+        self.assertIsNone(detail["actual"])
+        self.assertEqual(detail["actual_lifetime"], {"up": 60, "down": 40})
+        self.assertEqual(detail["traffic"], {"up": 70, "down": 30})
+        sbtool.reset_user_usage(self.base, "alice")
+        self.assertEqual(read()["actual"], {"up": 0, "down": 0})
 
     def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
         self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)

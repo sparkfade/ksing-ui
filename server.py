@@ -1108,9 +1108,18 @@ def h_user_usage(ctx):
         rows.append({"sid": sid, "name": srv["name"] if srv else "已删除节点",
                      "up": stat["up"], "down": stat["down"]})
     rows.sort(key=lambda r: (-(r["up"] + r["down"]), r["sid"]))
+    actual_total = {k: sum(r[k] for r in rows) for k in ("up", "down")}
+    offset = t["offsets"].get(name)
+    # 旧版重置只保存计费基线；倍率可随时间变化，不能据此反推实际用量。
+    actual = None
+    if offset is None:
+        actual = actual_total
+    elif "actual" in offset:
+        actual = {k: max(0, total - offset["actual"][k]) for k, total in actual_total.items()}
     return 200, {
         "name": name, "status": user_list_status(name, u, usage, online, now), "as_of": int(now),
         "traffic": usage, "lifetime": t["users"].get(name, {"up": 0, "down": 0}),
+        "actual": actual, "actual_lifetime": actual_total,
         "traffic_limit": u["traffic_limit"], "reset_day": u["reset_day"], "expire_at": u["expire_at"],
         "since": t["offsets"].get(name, {}).get("since", 0),
         "connected": [{"sid": sid, "name": servers[sid]["name"], "at": servers[sid]["presence_at"]}
