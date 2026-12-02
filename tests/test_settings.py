@@ -73,6 +73,68 @@ class SettingsHTTPTests(unittest.TestCase):
     def save_settings(self, **values):
         return self.request("PUT", "/api/settings", body=values, token=self.admin)
 
+    def routes(self):
+        status, _, body = self.request("GET", "/api/routes", token=self.admin)
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def add_route(self, **rule):
+        status, _, body = self.request("POST", "/api/routes", token=self.admin, body=rule)
+        self.assertEqual(status, 200)
+        return json.loads(body)["index"]
+
+    def test_route_edit_keeps_priority_and_replaces_conditions(self):
+        self.add_route(domain=["first.example"], outbound="direct")
+        index = self.add_route(domain=["old.example"], port=[80], users=["alice"], nodes=[self.SID],
+                               outbound="direct", dns="remote")
+        self.add_route(domain=["last.example"], outbound="direct")
+        before = self.routes()
+        path = f"/api/routes/{index}"
+        updated = {"domain_regex": [r"^a{1,3}\.example$"], "action": "reject"}
+        status, _, body = self.request("PUT", path, token=self.admin, body={
+            **updated, "version": before["rule_versions"][index],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["index"], index)
+        after = self.routes()
+        self.assertEqual(after["rules"], [before["rules"][0], updated, before["rules"][2]])
+        self.assertNotEqual(after["rule_versions"][index], before["rule_versions"][index])
+
+        config = json.loads(self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])["config"]
+        route_rules = config["route"]["rules"]
+        self.assertEqual(route_rules[-3]["domain"], "first.example")
+        self.assertEqual(route_rules[-2], {"domain_regex": updated["domain_regex"][0], "action": "reject"})
+        self.assertEqual(route_rules[-1]["domain"], "last.example")
+        self.assertEqual(config["dns"]["rules"], [])
+
+    def test_route_edit_rejects_stale_version_after_move_or_edit(self):
+        self.add_route(domain=["first.example"], outbound="direct")
+        self.add_route(domain=["second.example"], outbound="direct")
+        before = self.routes()
+        update = {"domain": ["new.example"], "outbound": "direct", "version": before["rule_versions"][0]}
+        self.assertEqual(self.request("POST", "/api/routes/move", token=self.admin,
+                                      body={"index": 0, "dir": 1})[0], 200)
+        self.assertEqual(self.request("PUT", "/api/routes/0", token=self.admin, body=update)[0], 409)
+        self.assertEqual(self.routes()["rules"], list(reversed(before["rules"])))
+        self.assertEqual(self.request("PUT", "/api/routes/1", token=self.admin, body=update)[0], 200)
+        after = self.routes()
+        self.assertEqual(self.request("PUT", "/api/routes/1", token=self.admin, body=update)[0], 409)
+        self.assertEqual(self.routes(), after)
+
+    def test_route_edit_permissions_and_validation_leave_original_intact(self):
+        self.add_route(domain=["first.example"], outbound="direct")
+        before = self.routes()
+        data = {"domain": ["new.example"], "outbound": "direct", "version": before["rule_versions"][0]}
+        self.assertEqual(self.request("PUT", "/api/routes/0", body=data)[0], 401)
+        self.assertEqual(self.request("PUT", "/api/routes/0", token=self.user, body=data)[0], 403)
+        self.assertEqual(self.request("PUT", "/api/routes/5", token=self.admin, body=data)[0], 404)
+        for invalid in ({"domain": []}, {"domain": "example.com"}, {"port": [0]}, {"port": [True]},
+                        {"rule_set": ["missing"]}, {"users": ["missing"]}, {"nodes": ["missing"]},
+                        {"outbound": "missing"}, {"dns": "missing"}, {"action": "unknown"}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("PUT", "/api/routes/0", token=self.admin, body={**data, **invalid})[0], 400)
+        self.assertEqual(self.routes(), before)
+
     def test_user_agent_covers_all_formats_and_landing_page_but_not_panel(self):
         self.assertEqual(self.save_settings(sub_user_agents=["mihomo/*", "ExactlyThis"])[0], 200)
         for query in ("", "?type=singbox", "?type=mihomo", "?format=raw", "?type=v2ray"):

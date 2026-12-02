@@ -13,11 +13,17 @@
         </div>
         <Badge v-if="r.action === 'reject'" color="red">拒绝</Badge>
         <Badge v-else :color="r.outbound === 'direct' ? 'dim' : 'cyan'">{{ r.outbound }}</Badge>
-        <Button small variant="danger" @click="delRule(index)">删除</Button>
+        <Badge v-if="r.dns" color="purple">dns:{{ r.dns }}</Badge>
+        <div class="row rule-acts">
+          <Button small :disabled="saving" @click="openEdit(index)">编辑</Button>
+          <Button small variant="danger" :disabled="saving" @click="delRule(index)">删除</Button>
+        </div>
       </div>
     </div>
 
-    <h4 class="add-title">添加规则</h4>
+    <h4 ref="editorHeading" class="add-title">{{ editing ? `编辑第 ${editing.index + 1} 条规则` : '添加规则' }}</h4>
+    <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
+    <p v-else-if="editing" class="muted">保留原有优先级、用户和节点范围。如需调整范围，请到「分流规则」页编辑。</p>
     <div class="form-grid">
       <div class="fw">
         <span class="lbl">规则集<i class="hint">搜索选择；未下载项点击后自动下载</i></span>
@@ -42,22 +48,26 @@
       <Input v-model="form.domain" label="域名" hint="逗号分隔" placeholder="example.com, google.com" />
       <Input v-model="form.domain_suffix" label="域名后缀" hint="逗号分隔" placeholder="google.com" />
       <Input v-model="form.domain_keyword" label="域名关键字" hint="逗号分隔" placeholder="google" />
-      <Input v-model="form.domain_regex" label="域名正则" hint="逗号分隔" placeholder="^.*\.google\..*$" />
+      <Input v-model="form.domain_regex" textarea :rows="2" label="域名正则" hint="一行一个表达式" placeholder="^.*\.google\..*$" />
       <Input v-model="form.ip_cidr" label="IP CIDR" hint="逗号分隔" placeholder="91.108.0.0/16" />
       <Input v-model="form.port" label="端口" hint="逗号分隔数字" placeholder="80, 443" />
-      <Select v-model="form.outbound" label="出站" :options="outboundOptions" :disabled="form.reject" />
+      <Select v-model="form.outbound" label="出站" :options="outboundOptions" :disabled="reject" />
       <div class="field-row">
-        <Toggle v-model="form.reject" label="拒绝该流量 (reject)" />
+        <Toggle v-model="reject" label="拒绝该流量 (reject)" />
       </div>
+      <Select v-model="form.dns" label="DNS 分流" :options="DNS_OPTIONS" />
     </div>
     <div class="row" style="margin-top: 14px; justify-content: flex-end">
-      <Button variant="primary" :loading="saving" @click="addRule">添加规则</Button>
+      <Button v-if="editing" :disabled="saving" @click="resetEditor">取消编辑</Button>
+      <Button variant="primary" :loading="saving" :disabled="loading || !!downloading || editing?.stale" @click="saveRule">
+        {{ editing ? '保存修改' : '添加规则' }}
+      </Button>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Empty from '@/component/ui/Empty.vue'
@@ -65,8 +75,9 @@ import Input from '@/component/ui/Input.vue'
 import Select from '@/component/ui/Select.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import Toggle from '@/component/ui/Toggle.vue'
-import { del as httpDel, get, post } from '@/util/request'
+import { ApiError, del as httpDel, get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
+import { condText, DNS_OPTIONS, routeRuleBody, ruleForm } from '@/util/routeRule'
 import { toast } from '@/util/toast'
 import type { NodeInfo, RouteRule, RoutesData, RulesetItem, ServerItem } from '@/types'
 
@@ -76,6 +87,7 @@ const props = defineProps<{
 }>()
 
 const rules = ref<RouteRule[]>([])
+const versions = ref<string[]>([])
 const nodeTags = ref<string[]>([])
 const servers = ref<ServerItem[]>([])
 const loading = ref(true)
@@ -83,18 +95,22 @@ const saving = ref(false)
 const setSearch = ref('')
 const setResults = ref<RulesetItem[]>([])
 const downloading = ref('')
+const editorHeading = ref<HTMLElement>()
+const editing = ref<{ index: number; version: string; stale?: boolean }>()
 let searchTimer: ReturnType<typeof setTimeout> | undefined
+let formRevision = 0
 
-const form = reactive({
-  rule_set: [] as string[],
-  domain: '',
-  domain_suffix: '',
-  domain_keyword: '',
-  domain_regex: '',
-  ip_cidr: '',
-  port: '',
-  outbound: 'direct',
-  reject: false,
+function newScopedRule() {
+  return ruleForm({
+    users: props.userName ? [props.userName] : [],
+    nodes: props.nodeSid ? [props.nodeSid] : [],
+  })
+}
+
+const form = reactive(newScopedRule())
+const reject = computed({
+  get: () => form.action === 'reject',
+  set: (value: boolean) => { form.action = value ? 'reject' : 'route' },
 })
 
 const scopedRules = computed(() =>
@@ -116,20 +132,6 @@ function serverName(sid: string): string {
   return servers.value.find((s) => s.sid === sid)?.name ?? sid
 }
 
-function condText(r: RouteRule): string[] {
-  const out: string[] = []
-  const push = (label: string, vals?: Array<string | number>) => {
-    if (vals?.length) out.push(`${label}: ${vals.join(', ')}`)
-  }
-  push('domain', r.domain)
-  push('suffix', r.domain_suffix)
-  push('keyword', r.domain_keyword)
-  push('regex', r.domain_regex)
-  push('ip', r.ip_cidr)
-  push('port', r.port)
-  return out
-}
-
 async function load() {
   loading.value = true
   try {
@@ -139,6 +141,7 @@ async function load() {
       get<ServerItem[]>('/api/servers'),
     ])
     rules.value = rc.rules
+    versions.value = rc.rule_versions
     nodeTags.value = Object.keys(nd).sort()
     servers.value = sv
   } catch (e) {
@@ -148,8 +151,29 @@ async function load() {
   }
 }
 
+function setForm(values: ReturnType<typeof ruleForm>) {
+  formRevision++
+  clearTimeout(searchTimer)
+  Object.assign(form, values)
+  setSearch.value = ''
+  setResults.value = []
+}
+
+function resetEditor() {
+  editing.value = undefined
+  setForm(newScopedRule())
+}
+
+async function openEdit(index: number) {
+  editing.value = { index, version: versions.value[index] }
+  setForm(ruleForm(rules.value[index]))
+  await nextTick()
+  editorHeading.value?.scrollIntoView({ block: 'nearest' })
+}
+
 function searchSets() {
   clearTimeout(searchTimer)
+  const revision = formRevision
   searchTimer = setTimeout(async () => {
     const q = setSearch.value.trim()
     if (!q) {
@@ -158,6 +182,7 @@ function searchSets() {
     }
     try {
       const r = await get<{ results: RulesetItem[] }>(`/api/rulesets?q=${encodeURIComponent(q)}`)
+      if (revision !== formRevision || q !== setSearch.value.trim()) return
       setResults.value = r.results.filter((x) => !form.rule_set.includes(x.tag)).slice(0, 20)
     } catch {
       /* 搜索失败静默 */
@@ -167,6 +192,7 @@ function searchSets() {
 
 async function pickSet(r: RulesetItem) {
   if (downloading.value) return
+  const revision = formRevision
   if (r.downloaded === false) {
     downloading.value = r.tag
     try {
@@ -183,56 +209,28 @@ async function pickSet(r: RulesetItem) {
       downloading.value = ''
     }
   }
+  if (revision !== formRevision) return
   if (!form.rule_set.includes(r.tag)) form.rule_set = [...form.rule_set, r.tag]
   setResults.value = setResults.value.filter((x) => x.tag !== r.tag)
 }
 
-function splitCsv(text: string): string[] {
-  return text.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean)
-}
-
-async function addRule() {
-  const body: Record<string, unknown> = {}
-  if (form.rule_set.length) body.rule_set = form.rule_set
-  for (const k of ['domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'ip_cidr'] as const) {
-    const vals = splitCsv(form[k])
-    if (vals.length) body[k] = vals
-  }
-  if (form.port.trim()) {
-    const ports = splitCsv(form.port).map(Number)
-    if (ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) {
-      toast('端口格式错误', 'error')
-      return
-    }
-    body.port = ports
-  }
-  if (!Object.keys(body).length) {
-    toast('至少需要一个匹配条件（规则集/域名/IP/端口）', 'error')
-    return
-  }
-  if (props.userName) body.users = [props.userName]
-  if (props.nodeSid) body.nodes = [props.nodeSid]
-  if (form.reject) body.action = 'reject'
-  else body.outbound = form.outbound
-
+async function saveRule() {
+  const target = editing.value
+  if (saving.value || target?.stale) return
   saving.value = true
   try {
-    await post('/api/routes', body)
-    toast('规则已添加，等待节点同步', 'success')
-    Object.assign(form, {
-      rule_set: [],
-      domain: '',
-      domain_suffix: '',
-      domain_keyword: '',
-      domain_regex: '',
-      ip_cidr: '',
-      port: '',
-      outbound: 'direct',
-      reject: false,
-    })
-    load()
+    const body = routeRuleBody(form)
+    if (target) await put(`/api/routes/${target.index}`, { ...body, version: target.version })
+    else await post('/api/routes', body)
+    toast(target ? '规则已更新，等待节点同步' : '规则已添加，等待节点同步', 'success')
+    resetEditor()
+    await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+    if (target && e instanceof ApiError && (e.status === 409 || e.status === 404)) {
+      target.stale = true
+      await load()
+    }
   } finally {
     saving.value = false
   }
@@ -240,12 +238,18 @@ async function addRule() {
 
 async function delRule(index: number) {
   if (!(await confirmDialog(`确定删除第 ${index + 1} 条规则？`))) return
+  saving.value = true
   try {
     await httpDel(`/api/routes/${index}`)
+    const target = editing.value
+    if (target?.index === index) resetEditor()
+    else if (target && target.index > index) target.stale = true
     toast('已删除，等待节点同步', 'success')
-    load()
+    await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -261,8 +265,13 @@ onMounted(load)
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
   padding: 8px 0;
   border-bottom: 1px dashed var(--c-border);
+}
+
+.rule-acts {
+  gap: 6px;
 }
 
 .rule-cond {

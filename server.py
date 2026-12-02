@@ -1176,59 +1176,105 @@ def h_routes_list(ctx):
     rc = routes_data()
     s = sbtool.get_settings(BASE)
     rc["effective_final"] = rc.get("final") or s.get("final", "direct")
+    rc["rule_versions"] = [route_version(rule) for rule in rc["rules"]]
     return 200, rc
 
 
-def h_routes_add(ctx):
-    b = ctx.body
+def route_version(rule):
+    encoded = json.dumps(rule, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def route_strings(b, key):
+    values = b.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+        raise ApiError("%s 必须为文本列表" % key)
+    return [v.strip() for v in values if v.strip()]
+
+
+def validate_route_rule(b):
     entry = {}
-    if b.get("rule_set"):
-        sets = [t for t in b["rule_set"] if t]
+    sets = route_strings(b, "rule_set")
+    if sets:
         cat = sbtool.load_json_strict(sbtool.paths(BASE)["catalog"], {})
         missing = [t for t in sets if t not in cat]
         if missing:
             raise ApiError("规则集不存在: %s" % ", ".join(missing))
         entry["rule_set"] = sets
-    mf = {}
     for key in ("domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr"):
-        vals = [v.strip() for v in (b.get(key) or []) if str(v).strip()]
+        vals = route_strings(b, key)
         if vals:
-            mf[key] = vals
-    if b.get("port"):
-        mf["port"] = [int(p) for p in b["port"]]
-    entry.update(mf)
-    if not entry.get("rule_set") and not mf:
+            entry[key] = vals
+    ports = b.get("port", [])
+    if not isinstance(ports, list):
+        raise ApiError("端口必须为列表")
+    if ports:
+        parsed_ports = []
+        for port in ports:
+            if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port.strip()):
+                port = int(port)
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ApiError("端口必须为 1–65535 的整数")
+            parsed_ports.append(port)
+        entry["port"] = parsed_ports
+    if not entry:
         raise ApiError("需要至少一个匹配条件")
-    users = [u.strip() for u in (b.get("users") or []) if u.strip()]
+    users = route_strings(b, "users")
     if users:
         all_users = sbtool.load_users(BASE)
         unknown = [u for u in users if u not in all_users]
         if unknown:
             raise ApiError("用户不存在: %s" % ", ".join(unknown))
         entry["users"] = users
-    nodes_scope = [str(n).strip() for n in (b.get("nodes") or []) if str(n).strip()]
+    nodes_scope = route_strings(b, "nodes")
     if nodes_scope:
         servers = sbtool.load_servers(BASE)
         unknown = [n for n in nodes_scope if n not in servers]
         if unknown:
             raise ApiError("节点不存在: %s" % ", ".join(unknown))
         entry["nodes"] = nodes_scope
-    if b.get("action") == "reject":
-        entry["action"] = "reject"
-    else:
-        outbound = (b.get("outbound") or "").strip()
+    action = b.get("action", "route")
+    if action not in ("route", "reject"):
+        raise ApiError("分流动作非法")
+    entry["action"] = action
+    if action == "route":
+        outbound = b.get("outbound", "")
+        if not isinstance(outbound, str):
+            raise ApiError("出站必须为文本")
+        outbound = outbound.strip()
         nodes = sbtool.load_json_strict(sbtool.paths(BASE)["nodes"], {})
         if outbound != "direct" and outbound not in nodes:
             raise ApiError("出站不存在: %s" % outbound)
-        entry["action"] = "route"
         entry["outbound"] = outbound
-    if b.get("dns") in ("remote", "remote-us"):
-        entry["dns"] = b["dns"]
+    dns = b.get("dns")
+    if dns in ("remote", "remote-us"):
+        entry["dns"] = dns
+    elif dns not in ("", None):
+        raise ApiError("DNS 出站非法")
+    return entry
+
+
+def h_routes_add(ctx):
     with PROC_LOCK:
         rc = routes_data()
-        rc["rules"].append(entry)
+        rc["rules"].append(validate_route_rule(ctx.body))
         sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
     return 200, {"ok": True, "index": len(rc["rules"]) - 1}
+
+
+def h_routes_update(ctx):
+    idx = int(ctx.match.group(1))
+    with PROC_LOCK:
+        rc = routes_data()
+        rules = rc["rules"]
+        if not (0 <= idx < len(rules)):
+            raise ApiError("规则不存在，请刷新列表", 404)
+        # 面板提交打开编辑器时的版本，避免列表移动或其他操作后覆盖错误的规则。
+        if "version" in ctx.body and ctx.body["version"] != route_version(rules[idx]):
+            raise ApiError("规则已被修改或移动，请重新打开编辑", 409)
+        rules[idx] = validate_route_rule(ctx.body)
+        sbtool.save_json(sbtool.paths(BASE)["routes"], rc)
+    return 200, {"ok": True, "index": idx}
 
 
 def h_routes_del(ctx):
@@ -2369,6 +2415,7 @@ ROUTES = [
     ("GET", r"/api/routes", h_routes_list, "admin"),
     ("POST", r"/api/routes", h_routes_add, "admin"),
     ("POST", r"/api/routes/move", h_routes_move, "admin"),
+    ("PUT", r"/api/routes/([0-9]{1,10})", h_routes_update, "admin"),
     ("DELETE", r"/api/routes/(\d+)", h_routes_del, "admin"),
     ("POST", r"/api/routes/final", h_routes_final, "admin"),
     ("DELETE", r"/api/routes/final", h_routes_final_del, "admin"),

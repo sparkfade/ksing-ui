@@ -3,7 +3,7 @@
     <div class="page-head">
       <h2>分流规则</h2>
       <div class="spacer"></div>
-      <Button variant="primary" @click="openAdd()">添加规则</Button>
+      <Button variant="primary" :disabled="saving" @click="openAdd()">添加规则</Button>
     </div>
     <p class="page-sub">规则按顺序匹配，越靠前优先级越高；未命中规则的流量走默认出口。</p>
 
@@ -61,19 +61,21 @@
           <Badge v-else :color="r.outbound === 'direct' ? 'dim' : 'cyan'">{{ r.outbound }}</Badge>
           <Badge v-if="r.dns" color="purple">dns:{{ r.dns }}</Badge>
           <div class="row rule-acts">
-            <Button small :disabled="i === 0" title="上移" @click="move(i, -1)">↑</Button>
-            <Button small :disabled="i === data.rules.length - 1" title="下移" @click="move(i, 1)">↓</Button>
-            <Button small variant="danger" @click="delRule(i)">删除</Button>
+            <Button small :disabled="saving || i === 0" title="上移" @click="move(i, -1)">↑</Button>
+            <Button small :disabled="saving || i === data.rules.length - 1" title="下移" @click="move(i, 1)">↓</Button>
+            <Button small :disabled="saving" @click="openEdit(i)">编辑</Button>
+            <Button small variant="danger" :disabled="saving" @click="delRule(i)">删除</Button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 添加规则 -->
-    <Drawer v-model:visible="addVisible" title="添加规则" width="500px">
+    <Drawer v-model:visible="editorVisible" :title="editing ? `编辑第 ${editing.index + 1} 条规则` : '添加规则'" width="500px">
       <p class="muted" style="margin: 0 0 14px; font-size: 12.5px">
-        各条件之间为「与」关系，至少需要一个匹配条件（规则集/域名/IP/端口）。规则追加到列表末尾。
+        各条件之间为「与」关系，至少需要一个匹配条件（规则集/域名/IP/端口）。
+        {{ editing ? '保存后保留原有优先级。' : '规则追加到列表末尾。' }}
       </p>
+      <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
 
       <div class="form-grid">
         <div class="fw">
@@ -107,7 +109,7 @@
         <Input v-model="form.domain" label="域名" hint="逗号分隔" placeholder="example.com, google.com" />
         <Input v-model="form.domain_suffix" label="域名后缀" hint="逗号分隔" placeholder="google.com, youtube.com" />
         <Input v-model="form.domain_keyword" label="域名关键字" hint="逗号分隔" placeholder="google" />
-        <Input v-model="form.domain_regex" label="域名正则" hint="逗号分隔" placeholder="^.*\.google\..*$" />
+        <Input v-model="form.domain_regex" textarea :rows="2" label="域名正则" hint="一行一个表达式" placeholder="^.*\.google\..*$" />
         <Input v-model="form.ip_cidr" label="IP CIDR" hint="逗号分隔" placeholder="91.108.0.0/16" />
         <Input v-model="form.port" label="端口" hint="逗号分隔数字" placeholder="80, 443" />
 
@@ -124,16 +126,14 @@
           { label: 'reject 拒绝', value: 'reject' },
         ]" />
         <Select v-if="form.action === 'route'" v-model="form.outbound" label="出站" :options="directAndNodes" />
-        <Select v-model="form.dns" label="DNS 分流" :options="[
-          { label: '无', value: '' },
-          { label: 'remote (1.1.1.1)', value: 'remote' },
-          { label: 'remote-us (8.8.8.8)', value: 'remote-us' },
-        ]" />
+        <Select v-model="form.dns" label="DNS 分流" :options="DNS_OPTIONS" />
       </div>
 
       <template #footer>
-        <Button @click="addVisible = false">取消</Button>
-        <Button variant="primary" :loading="saving" @click="saveRule">添加</Button>
+        <Button :disabled="saving" @click="editorVisible = false">取消</Button>
+        <Button variant="primary" :loading="saving" :disabled="editing?.stale" @click="saveRule">
+          {{ editing ? '保存修改' : '添加' }}
+        </Button>
       </template>
     </Drawer>
   </div>
@@ -150,14 +150,15 @@ import Input from '@/component/ui/Input.vue'
 import MultiSelect from '@/component/ui/MultiSelect.vue'
 import Select from '@/component/ui/Select.vue'
 import Spinner from '@/component/ui/Spinner.vue'
-import { del as httpDel, get, post } from '@/util/request'
+import { ApiError, del as httpDel, get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
+import { condText, DNS_OPTIONS, routeRuleBody, ruleForm } from '@/util/routeRule'
 import { toast } from '@/util/toast'
-import type { NodeInfo, RouteRule, RoutesData, RulesetItem, ServerItem, UserInfo } from '@/types'
+import type { NodeInfo, RoutesData, RulesetItem, ServerItem, UserInfo } from '@/types'
 
 const route = useRoute()
 
-const data = ref<RoutesData>({ rules: [], final: null, user_final: {}, effective_final: 'direct' })
+const data = ref<RoutesData>({ rules: [], rule_versions: [], final: null, user_final: {}, effective_final: 'direct' })
 const nodes = ref<Record<string, NodeInfo>>({})
 const servers = ref<ServerItem[]>([])
 const userNames = ref<string[]>([])
@@ -168,26 +169,14 @@ const finalPick = ref('direct')
 const ufUser = ref('')
 const ufOutbound = ref('direct')
 
-const addVisible = ref(false)
+const editorVisible = ref(false)
+const editing = ref<{ index: number; version: string; stale?: boolean }>()
 const setSearch = ref('')
 const setResults = ref<RulesetItem[]>([])
 const setSearching = ref(false)
 const setIndexed = ref(true)
 const setBuilding = ref(false)
-const form = reactive({
-  rule_set: [] as string[],
-  domain: '',
-  domain_suffix: '',
-  domain_keyword: '',
-  domain_regex: '',
-  ip_cidr: '',
-  port: '',
-  users: [] as string[],
-  nodes: [] as string[],
-  action: 'route' as 'route' | 'reject',
-  outbound: 'direct',
-  dns: '',
-})
+const form = reactive(ruleForm())
 
 const serverOptions = computed(() =>
   servers.value.map((s) => ({ label: `${s.name} (${s.sid})`, value: s.sid })),
@@ -217,20 +206,7 @@ const availableUsers = computed(() => {
 })
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
-
-function condText(r: RouteRule): string[] {
-  const out: string[] = []
-  const push = (label: string, vals?: Array<string | number>) => {
-    if (vals?.length) out.push(`${label}: ${vals.join(', ')}`)
-  }
-  push('domain', r.domain)
-  push('suffix', r.domain_suffix)
-  push('keyword', r.domain_keyword)
-  push('regex', r.domain_regex)
-  push('ip', r.ip_cidr)
-  push('port', r.port)
-  return out
-}
+let formRevision = 0
 
 async function load() {
   loading.value = true
@@ -310,47 +286,54 @@ async function delUserFinal(user: string) {
 }
 
 async function move(index: number, dir: -1 | 1) {
+  saving.value = true
   try {
     await post('/api/routes/move', { index, dir })
-    load()
+    await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+  } finally {
+    saving.value = false
   }
 }
 
 async function delRule(index: number) {
   if (!(await confirmDialog(`确定删除第 ${index + 1} 条规则？`))) return
+  saving.value = true
   try {
     await httpDel(`/api/routes/${index}`)
     toast('已删除', 'success')
-    load()
+    await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+  } finally {
+    saving.value = false
   }
 }
 
-function openAdd(preset?: string) {
-  Object.assign(form, {
-    rule_set: preset ? [preset] : [],
-    domain: '',
-    domain_suffix: '',
-    domain_keyword: '',
-    domain_regex: '',
-    ip_cidr: '',
-    port: '',
-    users: [],
-    nodes: [],
-    action: 'route',
-    outbound: 'direct',
-    dns: '',
-  })
+function openEditor(values: ReturnType<typeof ruleForm>) {
+  formRevision++
+  clearTimeout(searchTimer)
+  Object.assign(form, values)
   setSearch.value = ''
   setResults.value = []
-  addVisible.value = true
+  setSearching.value = false
+  editorVisible.value = true
+}
+
+function openAdd(preset?: string) {
+  editing.value = undefined
+  openEditor(ruleForm(preset ? { rule_set: [preset] } : undefined))
+}
+
+function openEdit(index: number) {
+  editing.value = { index, version: data.value.rule_versions[index] }
+  openEditor(ruleForm(data.value.rules[index]))
 }
 
 function searchSets() {
   clearTimeout(searchTimer)
+  const revision = formRevision
   searchTimer = setTimeout(async () => {
     const q = setSearch.value.trim()
     if (!q) {
@@ -360,12 +343,13 @@ function searchSets() {
     setSearching.value = true
     try {
       const r = await get<{ results: RulesetItem[]; indexed: boolean }>(`/api/rulesets?q=${encodeURIComponent(q)}`)
+      if (revision !== formRevision || q !== setSearch.value.trim()) return
       setIndexed.value = r.indexed
       setResults.value = r.results.filter((x) => !form.rule_set.includes(x.tag)).slice(0, 20)
     } catch {
       /* 搜索失败静默 */
     } finally {
-      setSearching.value = false
+      if (revision === formRevision) setSearching.value = false
     }
   }, 250)
 }
@@ -385,6 +369,7 @@ async function buildSetIndex() {
 }
 
 async function pickSet(r: RulesetItem) {
+  const revision = formRevision
   if (!r.downloaded) {
     // 未下载: 自动下载后再选中
     toast(`正在下载 ${r.tag} …`)
@@ -400,47 +385,28 @@ async function pickSet(r: RulesetItem) {
       return
     }
   }
+  if (revision !== formRevision || !editorVisible.value) return
   if (!form.rule_set.includes(r.tag)) form.rule_set = [...form.rule_set, r.tag]
   setResults.value = setResults.value.filter((x) => x.tag !== r.tag)
 }
 
-function splitCsv(text: string): string[] {
-  return text.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean)
-}
-
 async function saveRule() {
-  const body: Record<string, unknown> = {}
-  if (form.rule_set.length) body.rule_set = form.rule_set
-  for (const k of ['domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'ip_cidr'] as const) {
-    const vals = splitCsv(form[k])
-    if (vals.length) body[k] = vals
-  }
-  if (form.port.trim()) {
-    const ports = splitCsv(form.port).map(Number)
-    if (ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) {
-      toast('端口格式错误', 'error')
-      return
-    }
-    body.port = ports
-  }
-  if (!Object.keys(body).length) {
-    toast('至少需要一个匹配条件（规则集/域名/IP/端口）', 'error')
-    return
-  }
-  if (form.users.length) body.users = form.users
-  if (form.nodes.length) body.nodes = form.nodes
-  body.action = form.action
-  if (form.action === 'route') body.outbound = form.outbound
-  if (form.dns) body.dns = form.dns
-
+  const target = editing.value
+  if (saving.value || target?.stale) return
   saving.value = true
   try {
-    await post('/api/routes', body)
-    toast('规则已添加，等待节点同步', 'success')
-    addVisible.value = false
-    load()
+    const body = routeRuleBody(form)
+    if (target) await put(`/api/routes/${target.index}`, { ...body, version: target.version })
+    else await post('/api/routes', body)
+    toast(target ? '规则已更新，等待节点同步' : '规则已添加，等待节点同步', 'success')
+    editorVisible.value = false
+    await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+    if (target && e instanceof ApiError && (e.status === 409 || e.status === 404)) {
+      target.stale = true
+      await load()
+    }
   } finally {
     saving.value = false
   }

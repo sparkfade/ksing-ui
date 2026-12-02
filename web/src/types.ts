@@ -162,6 +162,7 @@ export interface RouteRule {
 
 export interface RoutesData {
   rules: RouteRule[]
+  rule_versions: string[]
   final: string | null
   user_final: Record<string, string>
   effective_final: string
