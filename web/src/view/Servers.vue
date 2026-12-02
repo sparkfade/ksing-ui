@@ -69,7 +69,15 @@
                   <Badge :color="s.synced ? 'green' : 'yellow'">{{ s.synced ? '已同步' : '待同步' }}</Badge>
                 </div>
                 <div class="mono faint meta-line">
-                  {{ fmtAgo(s.last_seen) }}<template v-if="s.agent_version"> · v{{ s.agent_version }}</template>
+                  {{ fmtAgo(s.last_seen) }} · Agent {{ s.agent_version ? `v${s.agent_version}` : '待上报' }}
+                </div>
+                <div class="faint meta-line">
+                  {{ !s.agent_auto_update ? '自动更新已暂停' : s.agent_update_https === false ? '自动更新需 HTTPS' :
+                    s.agent_target_version && s.agent_version === s.agent_target_version ? 'Agent 已是最新' :
+                    s.agent_target_version ? `面板发布 v${s.agent_target_version}` : '更新包不可用' }}
+                </div>
+                <div v-if="s.agent_auto_update && s.agent_update_error" class="last-err" :title="s.agent_update_error">
+                  {{ truncate(s.agent_update_error, 45) }}
                 </div>
                 <div v-if="s.last_error" class="last-err" :title="s.last_error">⚠ {{ truncate(s.last_error, 40) }}</div>
               </td>
@@ -151,6 +159,10 @@
         </div>
         <p v-else-if="form.users_mode === 'none'" class="muted cert-tip">此节点不下发任何用户，仅保留节点与配置。</p>
         <Input v-model="form.note" label="备注" placeholder="可留空" />
+        <div class="fw">
+          <Toggle v-model="form.agent_auto_update" label="Agent 自动更新" />
+          <p class="muted dns-hint">通过 HTTPS 跟随面板发布的 Agent 版本。暂停更新后，节点配置仍会自动同步。</p>
+        </div>
       </div>
       <template #footer>
         <Button @click="editVisible = false">取消</Button>
@@ -252,6 +264,7 @@ const form = reactive({
   name: '',
   port: 18443,
   traffic_multiplier: 1,
+  agent_auto_update: true,
   ip_mode: 'dual' as 'dual' | 'ipv4' | 'ipv6',
   cert_mode: 'acme' as 'acme' | 'selfip' | 'unsafe',
   domain: '',
@@ -404,6 +417,7 @@ function openAdd() {
     name: '',
     port: 18443,
     traffic_multiplier: 1,
+    agent_auto_update: true,
     ip_mode: 'dual',
     cert_mode: 'acme',
     domain: '',
@@ -427,6 +441,7 @@ function openEdit(s: ServerItem) {
     name: s.name,
     port: s.port,
     traffic_multiplier: s.traffic_multiplier,
+    agent_auto_update: s.agent_auto_update,
     ip_mode: s.ip_mode || 'dual',
     cert_mode: s.cert_mode || (s.domain || s.domain6 ? 'acme' : 'selfip'),
     domain: s.ip_mode === 'ipv6' ? s.domain6 : s.domain,
@@ -490,6 +505,7 @@ async function save() {
         name: form.name.trim(),
         port,
         traffic_multiplier: multiplier,
+        agent_auto_update: form.agent_auto_update,
         ip_mode: form.ip_mode,
         users_mode: form.users_mode,
         note: form.note,
@@ -509,6 +525,7 @@ async function save() {
       const body: Record<string, unknown> = {
         name: form.name.trim(), port, cert_mode: form.cert_mode, users_mode: form.users_mode,
         traffic_multiplier: multiplier,
+        agent_auto_update: form.agent_auto_update,
         ip_mode: form.ip_mode,
         dns_managed: form.cert_mode === 'acme' && form.dns_managed,
       }

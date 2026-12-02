@@ -5,7 +5,7 @@
       <div class="spacer"></div>
       <Button variant="primary" @click="openAdd">添加用户</Button>
     </div>
-    <p class="page-sub">用户被禁用、到期或超额后，订阅自动失效并秒级从节点剔除。</p>
+    <p class="page-sub">在线表示用户在至少一个节点有活动连接。状态每 10 秒刷新。<span v-if="statusStale">刷新失败，当前显示上一次的状态。</span></p>
 
     <div class="card">
       <Spinner v-if="loading" />
@@ -33,7 +33,7 @@
                 <div v-if="u.email" class="muted meta-line note-clip" :title="u.email">{{ u.email }}</div>
                 <div v-if="u.note" class="faint meta-line note-clip" :title="u.note">{{ u.note }}</div>
               </td>
-              <td><Badge :color="userStatus(u).color">{{ userStatus(u).text }}</Badge></td>
+              <td><Badge :color="statusLabels[u.status].color">{{ statusLabels[u.status].text }}</Badge></td>
               <td>
                 <div class="use">
                   <div class="meter"><i :class="useCls(u)" :style="{ width: usePct(u) + '%' }"></i></div>
@@ -220,7 +220,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Drawer from '@/component/ui/Drawer.vue'
@@ -240,9 +240,10 @@ import { confirmDialog } from '@/util/confirm'
 import { fmtBytes, fmtTime } from '@/util/format'
 import { toast } from '@/util/toast'
 import { subscriptionEntries } from '@/util/subscriptions'
-import type { NodeInfo, RoutesData, ServerItem, UserInfo } from '@/types'
+import type { ListedUser, NodeInfo, RoutesData, ServerItem, TrafficStat, UserInfo, UserStatus } from '@/types'
 
-const users = ref<UserInfo[]>([])
+const users = ref<ListedUser[]>([])
+const statusStale = ref(false)
 const loading = ref(true)
 const saving = ref(false)
 const revealed = ref(new Set<string>())
@@ -331,7 +332,6 @@ function isExpired(u: UserInfo): boolean {
 }
 
 function trafficOver(u: UserInfo): boolean {
-  if (isExpired(u)) return true
   const lim = u.traffic_limit || 0
   return lim > 0 && usedBytes(u) >= lim
 }
@@ -350,14 +350,13 @@ function useCls(u: UserInfo): string {
   return ''
 }
 
-function userStatus(u: UserInfo): { color: 'green' | 'red' | 'dim'; text: string } {
-  if (!u.enable) return { color: 'dim', text: '禁用' }
-  if (u.active === false) {
-    if (isExpired(u)) return { color: 'red', text: '已过期' }
-    return { color: 'red', text: '已超额' }
-  }
-  return { color: 'green', text: '正常' }
-}
+const statusLabels = {
+  online: { color: 'green', text: '在线' },
+  offline: { color: 'dim', text: '离线' },
+  expired: { color: 'yellow', text: '到期' },
+  exhausted: { color: 'red', text: '耗尽' },
+  disabled: { color: 'dim', text: '禁用' },
+} as const
 
 function tsToLocalInput(ts: number): string {
   const d = new Date(ts * 1000)
@@ -377,11 +376,12 @@ async function load(silent = false) {
   if (!silent) loading.value = true
   try {
     const [us, sv, nd] = await Promise.all([
-      get<UserInfo[]>('/api/users'),
+      get<ListedUser[]>('/api/users'),
       get<ServerItem[]>('/api/servers'),
       get<Record<string, NodeInfo>>('/api/nodes'),
     ])
     users.value = us
+    statusStale.value = false
     servers.value = sv
     nodeTags.value = Object.keys(nd).sort()
   } catch (e) {
@@ -638,7 +638,34 @@ async function del(u: UserInfo) {
   }
 }
 
-onMounted(load)
+let statusTimer: ReturnType<typeof setInterval>
+let checking = false
+async function refreshStatus() {
+  if (document.hidden || checking || loading.value) return
+  checking = true
+  const rows = users.value
+  try {
+    const states = await get<Record<string, { status: UserStatus; traffic: TrafficStat }>>('/api/users/status')
+    if (rows !== users.value) return  // 完整列表已经刷新，丢弃更早的快照
+    for (const u of rows) {
+      if (Object.hasOwn(states, u.name)) Object.assign(u, states[u.name])
+    }
+    statusStale.value = false
+  } catch {
+    statusStale.value = true
+  } finally {
+    checking = false
+  }
+}
+onMounted(() => {
+  void load()
+  statusTimer = setInterval(refreshStatus, 10_000)
+  document.addEventListener('visibilitychange', refreshStatus)
+})
+onUnmounted(() => {
+  clearInterval(statusTimer)
+  document.removeEventListener('visibilitychange', refreshStatus)
+})
 </script>
 
 <style scoped>

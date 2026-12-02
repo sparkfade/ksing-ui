@@ -1,5 +1,6 @@
 import base64
 import copy
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -74,6 +75,67 @@ class SettingsHTTPTests(unittest.TestCase):
 
     def save_settings(self, **values):
         return self.request("PUT", "/api/settings", body=values, token=self.admin)
+
+    def presence_report(self, token, **fields):
+        status, _, data = self.request("POST", "/agent/report", token=token, body={"stats": {}, **fields})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(data)["accounted"])
+
+    def status_of_alice(self):
+        status, _, data = self.request("GET", "/api/users/status", token=self.admin)
+        self.assertEqual(status, 200)
+        return json.loads(data)["alice"]["status"]
+
+    def test_online_requires_a_fresh_open_connection_on_an_assigned_node(self):
+        second = "b" * 64
+        nodes = sbtool.load_servers(self.base)
+        nodes["abcd5678"] = {**nodes[self.SID], "token_hash": sbtool.hash_server_token(second),
+                             "users_mode": "none"}
+        sbtool.save_servers(self.base, nodes)
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [13, 0]})  # 流量或面板登录不能证明在线
+        self.presence_report(second, online_users=["alice"])
+        self.assertEqual(self.status_of_alice(), "offline")
+        self.presence_report(self.NODE_TOKEN, online_users=["alice", "alice"])
+        self.assertEqual(self.status_of_alice(), "online")
+        self.assertEqual(self.request("PUT", "/api/servers/abcd5678", token=self.admin,
+                                      body={"users_mode": "selected", "users": ["alice"]})[0], 200)
+        self.presence_report(self.NODE_TOKEN, online_users=[])
+        self.assertEqual(self.status_of_alice(), "offline")  # 新分配不能沿用节点未获授权时的上报
+        self.presence_report(self.NODE_TOKEN, online_users=["alice"])
+        self.presence_report(second, online_users=["alice"])
+        self.presence_report(self.NODE_TOKEN, online_users=[])
+        self.assertEqual(self.status_of_alice(), "online")
+        self.presence_report(second, sb_running=False)
+        self.assertEqual(self.status_of_alice(), "offline")
+        self.presence_report(self.NODE_TOKEN, online_users=["alice"])
+        self.presence_report(self.NODE_TOKEN, online_users=[])
+        self.assertEqual(self.status_of_alice(), "offline")
+
+        now = server.time.time()
+        self.presence_report(self.NODE_TOKEN, online_users=["alice"])
+        with patch.object(server.time, "time", return_value=now + 31):
+            self.presence_report(self.NODE_TOKEN)  # 普通心跳不续期连接快照
+            self.assertEqual(self.status_of_alice(), "offline")
+
+    def test_admin_list_status_precedence_and_recovery(self):
+        self.assertEqual(self.request("GET", "/api/users/status")[0], 401)
+        self.assertEqual(self.request("GET", "/api/users/status", token=self.user)[0], 403)
+        self.presence_report(self.NODE_TOKEN, online_users=["alice"], stats={"alice": [40, 60]})
+        def check(expected, **edits):
+            if edits:
+                self.assertEqual(self.request("PUT", "/api/users/alice", token=self.admin, body=edits)[0], 200)
+            listed = json.loads(self.request("GET", "/api/users", token=self.admin)[2])
+            self.assertEqual(listed[0]["status"], expected)
+            self.assertEqual(self.status_of_alice(), expected)
+        check("online")
+        check("exhausted", traffic_limit=100)
+        check("expired", expire_at=1)
+        check("disabled", enable=False)
+        check("expired", enable=True)
+        check("exhausted", expire_at=0)
+        self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
+        self.presence_report(self.NODE_TOKEN, online_users=[])
+        check("offline")
 
     def test_node_multiplier_controls_quota_and_subscriptions_not_bandwidth(self):
         gib = 1024 ** 3
@@ -495,6 +557,41 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertNotIn("test-proxy-password", body)
+
+    def test_agent_release_auth_pause_and_config_sync_are_independent(self):
+        config = "/agent/config"
+        body = json.loads(self.request("GET", config, token=self.NODE_TOKEN)[2])
+        digest = body["agent_sha256"]
+        artifact = "/agent/agent.py?sha256=" + digest
+        same = config + "?hash=" + body["hash"]
+        for url in (same, artifact):
+            for token in (None, self.user, self.admin):
+                self.assertEqual(self.request("GET", url, token=token)[0], 401)
+        advertised = json.loads(self.request("GET", same, token=self.NODE_TOKEN)[2])
+        self.assertTrue(advertised["unchanged"])
+        self.assertEqual(advertised["agent_sha256"], digest)
+        status, headers, source = self.request("GET", artifact, token=self.NODE_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(hashlib.sha256(source.encode()).hexdigest(), digest)
+        self.assertIn(f'VERSION = "{advertised["agent_target_version"]}"', source)
+        self.assertEqual(self.request("GET", "/agent/agent.py?sha256=" + "0"*64, token=self.NODE_TOKEN)[0], 409)
+        path = "/api/servers/" + self.SID
+        self.assertEqual(self.request("PUT", path, body={"agent_auto_update": False}, token=self.user)[0], 403)
+        self.assertEqual(self.request("PUT", path, body={"agent_auto_update": "false"}, token=self.admin)[0], 400)
+        self.assertEqual(self.request("PUT", path, body={"agent_auto_update": False}, token=self.admin)[0], 200)
+        paused = json.loads(self.request("GET", same, token=self.NODE_TOKEN)[2])
+        self.assertTrue(paused["unchanged"])
+        self.assertNotIn("agent_sha256", paused)
+        self.assertEqual(self.request("GET", artifact, token=self.NODE_TOKEN)[0], 403)
+        self.assertEqual(self.request("PUT", path, body={"port": 10443}, token=self.admin)[0], 200)
+        changed = json.loads(self.request("GET", same, token=self.NODE_TOKEN)[2])
+        self.assertEqual(changed["config"]["inbounds"][0]["listen_port"], 10443)
+        self.assertNotIn("agent_sha256", changed)
+        self.assertEqual(self.request("PUT", path, body={"agent_auto_update": True}, token=self.admin)[0], 200)
+        self.assertEqual(self.request("GET", artifact, token=self.NODE_TOKEN)[0], 200)
+        self.assertEqual(self.request("PUT", path, body={"enabled": False}, token=self.admin)[0], 200)
+        self.assertEqual(self.request("GET", artifact, token=self.NODE_TOKEN)[0], 403)
 
     def test_static_root_ignores_symlink_outside_dist(self):
         with tempfile.TemporaryDirectory(dir=self.base) as web:

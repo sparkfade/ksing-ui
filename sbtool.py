@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1834,6 +1834,13 @@ def build_server_config(base, sid):
     }
     if not cert_providers:
         cfg.pop("certificate_providers")
+    if srv.get("token_hash"):
+        # 本机 Agent 查询已认证且未关闭的连接；密钥不复用节点令牌。
+        cfg["services"] = [{
+            "type": "api", "tag": "ksing-presence", "listen": "127.0.0.1",
+            "listen_port": 18900 if srv["port"] != 18900 else 18901,
+            "secret": hmac.new(srv["token_hash"].encode(), b"ksing-local-presence", hashlib.sha256).hexdigest(),
+        }]
     meta = {"rulesets": rulesets_meta, "users": sorted(unames), "sni": server_sni(s, srv),
             "domain": srv.get("domain", ""), "domain6": srv.get("domain6", ""),
             "ip_mode": srv.get("ip_mode") or "dual", "cert_mode": cert_mode}

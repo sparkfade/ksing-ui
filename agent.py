@@ -39,7 +39,8 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.5.2"
+VERSION = "1.7.0"
+MAX_AGENT_BYTES = 1024 * 1024
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
 if not os.path.exists(CFG_PATH):
@@ -76,7 +77,7 @@ def log(msg):
 # ------------------------------------------------------------------ 面板 HTTPS (CA 固定)
 
 def make_ssl_ctx():
-    if CA and os.path.exists(CA):
+    if _C.get("ca") or (CA and os.path.exists(CA)):
         # 只信任面板这张自签证书, 等效于证书指纹锁定; 故不再校验主机名
         ctx = ssl.create_default_context(cafile=CA)
         ctx.check_hostname = False
@@ -103,7 +104,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}),
 _PUBLIC_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
-def api(method, path, body=None, timeout=30):
+def api(method, path, body=None, timeout=30, max_bytes=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(PANEL + path, data=data, method=method, headers={
         "Authorization": "Bearer " + TOKEN,
@@ -112,8 +113,11 @@ def api(method, path, body=None, timeout=30):
     })
     try:
         with _OPENER.open(req, timeout=timeout) as r:
-            out = r.read()
+            out = r.read(max_bytes + 1) if max_bytes is not None else r.read()
+            if max_bytes is not None and len(out) > max_bytes:
+                raise ValueError("下载内容超出大小限制")
     except urllib.error.HTTPError as e:
+        e.close()
         if e.code == 401:
             log("!! 节点 token 已失效(401): 请在面板对本节点执行「重新部署」获取新安装命令")
         elif e.code == 403:
@@ -442,7 +446,7 @@ def singbox_process_epoch():
             r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", svc_name()],
                                capture_output=True, text=True, timeout=5)
             pid = int((r.stdout or "").strip() or 0)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pid = 0
     if not pid:
         try:
@@ -669,32 +673,72 @@ def cached_public_ip():
     return ips["ipv4"] or ips["ipv6"]
 
 
+def install_agent_update(data, version):
+    """先在节点当前 Python/配置下预检，再原子切换；exec 失败恢复旧脚本。"""
+    me = os.path.abspath(__file__)
+    folder = os.path.dirname(me)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".agent-update-", suffix=".py")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o700)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        # 仅在 HTTPS 及摘要已验证后执行。非 __main__ 导入，不启动服务、不获取实例锁。
+        check = subprocess.run([sys.executable, "-I", "-B", "-c",
+                                "import runpy,sys; m=runpy.run_path(sys.argv[1]); "
+                                "sys.exit(not (m.get('VERSION') == sys.argv[2] and callable(m.get('main'))))",
+                                tmp, version], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        if check.returncode != 0:
+            raise ValueError("Agent 预检失败（版本、语法或运行环境不匹配）")
+        with REPORT_LOCK:  # 等待正在进行的流量上报完成，不打断 pending/基线提交
+            os.link(me, tmp + ".bak")
+            os.replace(tmp + ".bak", me + ".previous")
+            os.replace(tmp, me)
+            try:
+                log("Agent 已校验，切换到 v%s" % version)
+                os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
+            except OSError:
+                os.replace(me + ".previous", me)
+                raise
+    finally:
+        for path in (tmp, tmp + ".bak"):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+AGENT_UPDATE_ERROR = ""
+_UPDATE_RETRY = ("", 0.0)
+
+
 def self_update(resp):
-    """面板下发的 agent_sha256 与自身不一致时, 从面板拉新版本并原地重启。
-    仅 HTTPS 通道启用 (明文 HTTP 下 hash 与代码可被同时伪造, 禁用以防 RCE)。"""
-    if not IS_HTTPS:
+    """跟随已认证 HTTPS 面板发布，只前进版本，不接受清单指定的任意 URL。"""
+    global AGENT_UPDATE_ERROR, _UPDATE_RETRY
+    version = resp.get("agent_target_version")
+    digest = resp.get("agent_sha256")
+    if not IS_HTTPS or version is None:
+        AGENT_UPDATE_ERROR = ""
         return
-    want = resp.get("agent_sha256")
-    if not want:
+    if (not isinstance(version, str) or not re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}", version)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        AGENT_UPDATE_ERROR = "Agent 更新信息格式错误"
+        return
+    if tuple(map(int, version.split("."))) <= tuple(map(int, VERSION.split("."))):
+        AGENT_UPDATE_ERROR = ""
+        return
+    if _UPDATE_RETRY[0] == digest and time.monotonic() < _UPDATE_RETRY[1]:
         return
     try:
-        with open(os.path.abspath(__file__), "rb") as f:
-            if hashlib.sha256(f.read()).hexdigest() == want:
-                return
-        data = api("GET", "/agent/agent.py")
-        if hashlib.sha256(data).hexdigest() != want:
-            log("agent 更新包校验失败, 跳过")
-            return
-        me = os.path.abspath(__file__)
-        tmp = me + ".new"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.chmod(tmp, 0o700)
-        os.replace(tmp, me)
-        log("agent 已自更新, 重启")
-        os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
+        data = api("GET", "/agent/agent.py?sha256=" + digest, max_bytes=MAX_AGENT_BYTES)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Agent 更新包 SHA-256 不匹配")
+        install_agent_update(data, version)
     except Exception as e:  # noqa: BLE001
-        log("agent 自更新失败: %s" % e)
+        _UPDATE_RETRY = (digest, time.monotonic() + 60)
+        AGENT_UPDATE_ERROR = "v%s 更新失败：%s" % (version, str(e)[:120])
+        log(AGENT_UPDATE_ERROR)
 
 
 def apply_agent_settings(resp):
@@ -894,6 +938,26 @@ def _build_traffic_snapshot(current, epoch):
     return None
 
 
+def query_online_users():
+    """官方 CLI 在管道模式输出无表头的 TSV，只列出未关闭的连接。"""
+    with open(os.path.join(DIR, "config.json"), encoding="utf-8") as f:
+        services = json.load(f).get("services", [])
+    svc = next((s for s in services if s.get("tag") == "ksing-presence"), None)
+    if not svc or svc.get("listen") != "127.0.0.1" or not svc.get("secret"):
+        return None  # 旧配置还未切换，没有快照
+    result = subprocess.run(
+        [BIN, "api", "connection", "list", "--columns", "inbound,user",
+         "--url", "http://127.0.0.1:%d" % svc["listen_port"]],
+        env={**os.environ, "BOX_API_SECRET": svc["secret"], "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"},
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3, check=True)
+    users = set()
+    for line in result.stdout.splitlines():
+        inbound, _, user = line.partition("\t")
+        if inbound == "anytls/anytls-in" and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
+            users.add(user)
+    return sorted(users)
+
+
 def _report(state, require_snapshot=False):
     pending = load_pending()
     report_id = pending["id"] if pending else ""
@@ -917,6 +981,8 @@ def _report(state, require_snapshot=False):
         "stats": stats,
         "applied_hash": state.get("hash", ""),
         "agent_version": VERSION,
+        "agent_update_https": IS_HTTPS,
+        "agent_update_error": AGENT_UPDATE_ERROR,
         "last_error": LAST_ERROR[0],
         "sb_running": singbox_running(),
     }
@@ -930,6 +996,14 @@ def _report(state, require_snapshot=False):
     ci = cert_info()
     if ci:
         body["cert"] = ci
+    if body["sb_running"]:
+        try:
+            online = query_online_users()
+            if online is not None:
+                body["online_users"] = online
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # 采样失败不是“零连接”；继续发送心跳与流量，旧快照由面板限时淘汰。
+            body["last_error"] = body["last_error"] or "无法读取节点用户连接状态"
     resp = api_json("POST", "/agent/report", body)
     if report_id and not resp.get("accounted", True):
         raise RuntimeError("面板暂未确认流量记账, 下轮将按原报告 ID 重试")
@@ -977,7 +1051,7 @@ def acquire_instance_lock():
     except OSError:
         print("已有另一个 ksing-agent 实例在运行, 本实例退出", flush=True)
         sys.exit(1)
-    return fp  # 保持引用防 GC 关闭; flock 随 os.execv 自更新保留
+    return fp  # 保持引用；Python fd 默认 close-on-exec，新 Agent 启动后重新加锁
 
 
 _LOCK_F = None

@@ -44,6 +44,9 @@ export interface UserInfo {
   reset_day?: number
 }
 
+export type UserStatus = 'online' | 'offline' | 'expired' | 'exhausted' | 'disabled'
+export type ListedUser = UserInfo & { status: UserStatus }
+
 export interface FamilyStatus {
   enabled: boolean
   active: boolean
@@ -84,6 +87,10 @@ export interface ServerItem {
   last_seen: number
   online: boolean
   agent_version: string
+  agent_target_version: string
+  agent_auto_update: boolean
+  agent_update_https: boolean | null
+  agent_update_error: string
   last_error: string
   sb_running?: boolean | null
   applied_hash: string

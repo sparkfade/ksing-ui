@@ -15,6 +15,7 @@ ksing-ui server - AnyTLS 入站 + Shadowsocks 分流出站 中控面板后端
 """
 
 import base64
+import functools
 import hashlib
 import html
 import json
@@ -270,7 +271,15 @@ def touch_server(sid, **fields):
         servers = sbtool.load_servers(BASE)
         if sid not in servers:
             return
-        servers[sid].update(fields)
+        srv = servers[sid]
+        if fields.get("online_users"):
+            allowed = set()
+            if srv["enabled"] and srv["token_hash"] and srv["users_mode"] != "none":
+                allowed = set(sbtool.load_users(BASE))
+                if srv["users_mode"] == "selected":
+                    allowed.intersection_update(srv["users"])
+            fields["online_users"] = sorted(allowed.intersection(fields["online_users"]))
+        srv.update(fields)
         sbtool.save_servers(BASE, servers)
 
 
@@ -333,7 +342,7 @@ def _input_key(sid, srv):
                 g.append(0)
         # 规则集内容变化必经 update 重写 catalog.json, 用其 mtime 代理数千个文件的 stat
         _KEY_CACHE.update(at=time.time(), key=tuple(g))
-    return tuple(map(str, g)) + (str(srv.get("port")),
+    return tuple(map(str, g)) + (str(srv.get("port")), srv.get("token_hash", ""),
                                  str(srv.get("users_mode") or ""),
                                  str(tuple(srv.get("users") or [])),
                                  str(bool(srv.get("enabled", True))),
@@ -393,6 +402,10 @@ def server_view(sid, srv, traffic=None):
         "desired_hash": want,
         "synced": bool(applied and want and applied == want),
         "agent_version": srv.get("agent_version", ""),
+        "agent_target_version": agent_release()[0],
+        "agent_auto_update": srv.get("agent_auto_update", True),
+        "agent_update_https": srv.get("agent_update_https"),
+        "agent_update_error": srv.get("agent_update_error", ""),
         "sb_running": srv.get("sb_running"),
         "last_error": srv.get("last_error", ""),
         "traffic": {"up": t.get("up", 0), "down": t.get("down", 0)},
@@ -1022,12 +1035,57 @@ def checked_user_email(users, name, value):
         raise ApiError(str(e)) from e
 
 
+def online_user_names(settings, now):
+    online = set()
+    ttl = max(30, 2 * settings["node_heartbeat_interval"] + 10)
+    for srv in sbtool.load_servers(BASE).values():
+        if not srv["enabled"] or not srv["token_hash"] or srv.get("sb_running") is False:
+            continue
+        if not 0 <= now - srv.get("presence_at", 0) < ttl:
+            continue
+        snapshot = srv.get("online_users", [])
+        if srv["users_mode"] == "all":
+            online.update(snapshot)
+        elif srv["users_mode"] == "selected":
+            online.update(set(srv["users"]).intersection(snapshot))
+    return online
+
+
+def user_list_status(name, u, usage, online, now):
+    if not u.get("enable", True):
+        return "disabled"
+    if u.get("expire_at") and u["expire_at"] <= now:
+        return "expired"
+    if u.get("traffic_limit") and usage["up"] + usage["down"] >= u["traffic_limit"]:
+        return "exhausted"
+    return "online" if name in online else "offline"
+
+
+def h_users_status(ctx):
+    """列表轮询只取状态及本周期用量，不重复生成链接或传输凭据。"""
+    now = time.time()
+    online = online_user_names(sbtool.get_settings(BASE), now)
+    traffic = sbtool.load_traffic(BASE)
+    result = {}
+    for name, u in sbtool.load_users(BASE).items():
+        usage = sbtool.effective_usage(BASE, name, traffic)
+        result[name] = {"status": user_list_status(name, u, usage, online, now), "traffic": usage}
+    return 200, result
+
+
 def h_users_list(ctx):
     s = sbtool.get_settings(BASE)
     users = sbtool.load_users(BASE)
+    now = time.time()
+    online = online_user_names(s, now)
     host = request_host_port(ctx.headers)
     scheme = "https" if ctx.headers.get("X-Forwarded-Proto") == "https" else "http"
-    return 200, [user_view(n, u, s, host, scheme) for n, u in users.items()]
+    rows = []
+    for n, u in users.items():
+        row = user_view(n, u, s, host, scheme)
+        row["status"] = user_list_status(n, u, row["traffic"], online, now)
+        rows.append(row)
+    return 200, rows
 
 
 def h_users_add(ctx):
@@ -1610,6 +1668,10 @@ def h_settings_admin(ctx):
 
 def _validate_server_payload(b, partial=False):
     out = {}
+    if "agent_auto_update" in b:
+        if not isinstance(b["agent_auto_update"], bool):
+            raise ApiError("Agent 自动更新必须是布尔值")
+        out["agent_auto_update"] = b["agent_auto_update"]
     if "traffic_multiplier" in b or not partial:
         try:
             out["traffic_multiplier_pct"] = sbtool.multiplier_percent(b.get("traffic_multiplier", 1))
@@ -1773,6 +1835,9 @@ def h_servers_update(ctx):
         dns_changed = any(servers[sid].get(k) != merged.get(k) for k in dns_keys)
         # 注意不能清空 dns_sync: off 族残留记录的清道夫需要其中的旧 name/ip
         servers[sid].update(merged)
+        if not merged.get("enabled", True):
+            servers[sid].pop("online_users", None)
+            servers[sid].pop("presence_at", None)
         sbtool.save_servers(BASE, servers)
     if dns_changed:
         # 清理旧方案里已不在新方案的域名记录 (改名/切模式后旧记录不悬垂)
@@ -1870,6 +1935,8 @@ def h_servers_token(ctx):
             raise ApiError("节点不存在", 404)
         servers[sid]["install_hash"] = sbtool.hash_server_token(token)
         servers[sid].pop("token_hash", None)  # 旧节点令牌立即失效, 重装激活时轮换新令牌
+        servers[sid].pop("online_users", None)
+        servers[sid].pop("presence_at", None)
         sbtool.save_servers(BASE, servers)
     return 200, {"ok": True, "token": token,
                  "install_command": install_command(sid, token, request_host_port(ctx.headers),
@@ -2124,11 +2191,16 @@ def h_agent_config(ctx):
                     _CONFPULL.pop(ctx.sid, None)
     # 长轮询期间可能已撤销节点令牌或禁用该节点。
     with PROC_LOCK:
-        if auth_agent(ctx.headers)[0] != ctx.sid:
+        sid, srv, _ = auth_agent(ctx.headers)
+        if sid != ctx.sid:
             raise ApiError("令牌无效", 401)
         touch_server(ctx.sid, last_seen=int(time.time()))
-    agent_meta = {"agent_sha256": agent_py_sha256(),
-                  "heartbeat_interval": sbtool.get_settings(BASE)["node_heartbeat_interval"]}
+    agent_meta = {"heartbeat_interval": sbtool.get_settings(BASE)["node_heartbeat_interval"]}
+    if srv.get("agent_auto_update", True):
+        version, digest, _ = agent_release()
+        if digest:
+            # 同时兼容只识别 agent_sha256 的旧版 HTTPS Agent。
+            agent_meta.update(agent_target_version=version, agent_sha256=digest)
     if cur and cur == h:
         # 即使配置未变也带上 agent 版本信息, 便于节点自更新
         return 200, {"unchanged": True, "hash": h, **agent_meta}
@@ -2141,18 +2213,20 @@ def h_agent_config(ctx):
     return 200, bundle
 
 
-_AGENT_SHA = {"at": 0, "sha": ""}
-
-
-def agent_py_sha256():
-    if time.time() - _AGENT_SHA["at"] > 30 or not _AGENT_SHA["sha"]:
-        try:
-            with open(os.path.join(ROOT, "agent.py"), "rb") as f:
-                _AGENT_SHA["sha"] = hashlib.sha256(f.read()).hexdigest()
-        except OSError:
-            pass
-        _AGENT_SHA["at"] = time.time()
-    return _AGENT_SHA["sha"]
+@functools.lru_cache(maxsize=1)
+def agent_release():
+    """同一次面板发布固定一份本地快照：版本、校验值和下载内容始终一致。"""
+    path = os.path.join(ROOT, "agent.py")
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1024 * 1024 + 1)
+        match = re.search(rb'^VERSION = "(\d{1,6}\.\d{1,6}\.\d{1,6})"$', data, re.M)
+        if match and len(data) <= 1024 * 1024:
+            compile(data, path, "exec", dont_inherit=True)
+            return match[1].decode("ascii"), hashlib.sha256(data).hexdigest(), data
+    except (OSError, ValueError, SyntaxError):
+        pass
+    return "", "", b""
 
 
 def h_agent_ruleset(ctx):
@@ -2181,8 +2255,15 @@ def h_agent_binary(ctx):
 
 
 def h_agent_agentpy(ctx):
-    with open(os.path.join(ROOT, "agent.py"), "rb") as f:
-        return 200, Raw(f.read(), "text/x-python")
+    _, digest, data = agent_release()
+    if not data:
+        raise ApiError("Agent 发布包不可用", 503)
+    if "sha256" in ctx.query:  # 新版在线升级；无参数的首次安装仍然可用
+        if not ctx.srv.get("agent_auto_update", True):
+            raise ApiError("该节点已暂停 Agent 自动更新", 403)
+        if ctx.query["sha256"] != digest:
+            raise ApiError("Agent 版本已变更，请重新获取更新信息", 409)
+    return 200, Raw(data, "text/x-python")
 
 
 def h_agent_install(ctx):
@@ -2264,6 +2345,8 @@ def h_agent_report(ctx):
               "applied_hash": str(b.get("applied_hash") or "")[:64],
               "agent_version": str(b.get("agent_version") or "")[:32],
               "last_error": str(b.get("last_error") or "")[:300]}
+    fields["agent_update_https"] = b.get("agent_update_https") if isinstance(b.get("agent_update_https"), bool) else None
+    fields["agent_update_error"] = str(b.get("agent_update_error") or "")[:160]
     if reported_ip:
         fields["reported_ip"] = reported_ip
     if has_family_fields:
@@ -2287,6 +2370,12 @@ def h_agent_report(ctx):
             fields["reported_ipv6"] = reported_ipv6
     if "sb_running" in b:  # 旧 agent 无此字段时保留未知, 不误报核心停止
         fields["sb_running"] = bool(b.get("sb_running"))
+    snapshot = b.get("online_users")
+    if fields.get("sb_running") is False:
+        fields.update(online_users=[], presence_at=now)
+    elif isinstance(snapshot, list) and len(snapshot) <= 10000 and all(
+            isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", n) for n in snapshot):
+        fields.update(online_users=sorted(set(snapshot)), presence_at=now)
     cert = b.get("cert")
     if isinstance(cert, dict):  # agent 上报的证书状态
         try:
@@ -2583,6 +2672,7 @@ ROUTES = [
     ("GET", r"/api/certs", h_certs, "admin"),
     ("GET", r"/api/agent-info", h_agent_info, "admin"),
     ("GET", r"/api/users", h_users_list, "admin"),
+    ("GET", r"/api/users/status", h_users_status, "admin"),
     ("POST", r"/api/users", h_users_add, "admin"),
     ("PUT", r"/api/users/([^/]+)", h_users_update, "admin"),
     ("PUT", r"/api/users/([^/]+)/servers", h_users_servers, "admin"),
