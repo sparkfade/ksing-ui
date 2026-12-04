@@ -382,9 +382,11 @@ function tsToLocalInput(ts: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-function quotaFields(gb: number | string, local: string, day: number | string): Record<string, number> {
+const BYTES_PER_GIB = 1073741824
+
+function quotaFields(gb: number | string, local: string, day: number | string) {
   return {
-    traffic_limit: Math.round((Number(gb) || 0) * 1073741824),
+    traffic_limit: Math.round((Number(gb) || 0) * BYTES_PER_GIB),
     expire_at: local ? Math.floor(new Date(local).getTime() / 1000) : 0,
     reset_day: Math.min(31, Math.max(0, Math.round(Number(day) || 0))),
   }
@@ -542,7 +544,7 @@ function openEdit(u: UserInfo) {
   Object.assign(editForm, {
     email: u.email || '',
     note: u.note,
-    traffic_limit_gb: u.traffic_limit ? +(u.traffic_limit / 1073741824).toFixed(2) : 0,
+    traffic_limit_gb: (u.traffic_limit || 0) / BYTES_PER_GIB,
     expire_local: u.expire_at ? tsToLocalInput(u.expire_at) : '',
     reset_day: u.reset_day || 0,
     resetPassword: false,
@@ -565,7 +567,10 @@ async function saveEdit() {
   if (!u) return
   const body: Record<string, unknown> = { note: editForm.note }
   if (editForm.email.trim() !== (u.email || '')) body.email = editForm.email.trim()
-  Object.assign(body, quotaFields(editForm.traffic_limit_gb, editForm.expire_local, editForm.reset_day))
+  const quota = quotaFields(editForm.traffic_limit_gb, editForm.expire_local, editForm.reset_day)
+  if (quota.traffic_limit !== (u.traffic_limit || 0)) body.traffic_limit = quota.traffic_limit
+  if (editForm.expire_local !== (u.expire_at ? tsToLocalInput(u.expire_at) : '')) body.expire_at = quota.expire_at
+  if (quota.reset_day !== (u.reset_day || 0)) body.reset_day = quota.reset_day
   if (editForm.resetPassword) body.password = editForm.password || genPassword()
   if (editForm.panelMode === 'set') {
     if (!editForm.panel_password) {

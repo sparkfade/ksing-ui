@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -854,6 +854,15 @@ def load_users(base):
 def save_users(base, users):
     save_json(paths(base)["users"], users)
 
+
+def validate_proxy_password(users, name, password):
+    if not isinstance(password, str) or not password:
+        raise ValueError("AnyTLS 密码必须是非空文本")
+    if any(other != name and u["password"] == password for other, u in users.items()):
+        raise ValueError("AnyTLS 密码已被其他用户使用")
+    return password
+
+
 def cmd_user(args):
     base = data_dir(args)
     users = load_users(base)
@@ -869,6 +878,10 @@ def cmd_user(args):
         if args.name in users:
             die("用户 %s 已存在" % args.name)
         pw = args.password or gen_password()
+        try:
+            validate_proxy_password(users, args.name, pw)
+        except ValueError as e:
+            die(str(e))
         users[args.name] = {
             "password": pw, "enable": True, "token": gen_token(),
             "panel_password_hash": hash_password(args.panel_password) if args.panel_password else "",
@@ -890,7 +903,10 @@ def cmd_user(args):
         if email is not None:
             u["email"] = email
         if args.password:
-            u["password"] = args.password
+            try:
+                u["password"] = validate_proxy_password(users, args.name, args.password)
+            except ValueError as e:
+                die(str(e))
             print("已重置 %s 的 AnyTLS 密码" % args.name)
         if args.panel_password:
             u["panel_password_hash"] = hash_password(args.panel_password)
@@ -1900,7 +1916,11 @@ def _roll_traffic_periods(t, users, now):
     return changed
 
 
-def add_traffic(base, sid, stats, report_id="", now=None):
+class TrafficEpochChanged(Exception):
+    """报告属于被替换的账本，节点须重新建立本地统计基线。"""
+
+
+def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
     """同时记用户总账、节点实际流量及其扣除的计费流量；report_id 用于重试去重。
     返回 True=本次已记账, False=重复报告已忽略。带文件锁保证并发安全"""
     import fcntl
@@ -1910,6 +1930,8 @@ def add_traffic(base, sid, stats, report_id="", now=None):
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             t = _load_traffic_for_update(base)
+            if t.get("traffic_epoch", "") != traffic_epoch:
+                raise TrafficEpochChanged(t.get("traffic_epoch", ""))
             sv = t["servers"].setdefault(sid, {"up": 0, "down": 0, "users": {}})
             if report_id and sv.get("last_report_id") == report_id:
                 return False
@@ -1958,11 +1980,8 @@ def add_traffic(base, sid, stats, report_id="", now=None):
 
 
 def load_traffic(base):
-    t = load_json(paths(base)["traffic"], {})
-    t.setdefault("users", {})
-    t.setdefault("servers", {})
-    t.setdefault("offsets", {})  # 用户流量周期偏移: {name: {up, down, since}}
-    return t
+    # 损坏或暂时不可读不是「零用量」；不要把已耗尽账号误判成可用。
+    return _load_traffic_for_update(base)
 
 
 def period_start(reset_day, now=None):
@@ -1993,10 +2012,8 @@ def user_active(base, name, u, t=None):
     """用户是否可下发/可订阅: 启用 且未超额到期 且未过期 且未超流量"""
     if not u.get("enable", True):
         return False
-    if u.get("exceeded"):
-        return False
     exp = u.get("expire_at") or 0
-    if exp and exp < time.time():
+    if exp and exp <= time.time():
         return False
     limit = int(u.get("traffic_limit") or 0)
     if limit > 0:
@@ -2026,7 +2043,7 @@ def sync_user_states(base, users_lock=None):
                 exp = u.get("expire_at") or 0
                 limit = int(u.get("traffic_limit") or 0)
                 used = effective_usage(base, name, t)
-                block_map[name] = bool((exp and exp < now)
+                block_map[name] = bool((exp and exp <= now)
                                        or (limit and used["up"] + used["down"] >= limit))
             if t_changed:
                 save_json(P["traffic"], t)
@@ -2062,6 +2079,44 @@ def reset_user_usage(base, name):
             t = _load_traffic_for_update(base)
             _reset_usage_offset(t, name, int(time.time()))
             save_json(P["traffic"], t)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def reset_all_traffic(base):
+    """备份原账本（即使无法解析），然后原子替换。调用方需与实时速率发布串行化。"""
+    import fcntl
+    path = paths(base)["traffic"]
+    os.makedirs(base, exist_ok=True)
+    with open(path + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        backup = None
+        try:
+            try:
+                src = open(path, "rb")
+            except FileNotFoundError:
+                src = None
+            if src is not None:
+                with src:
+                    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                    fd, backup = tempfile.mkstemp(prefix=f"traffic-backup-{stamp}-", suffix=".json", dir=base)
+                    try:
+                        with os.fdopen(fd, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        dfd = os.open(base, os.O_DIRECTORY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        os.unlink(backup)
+                        raise
+            now = int(time.time())
+            save_json(path, {"traffic_epoch": secrets.token_hex(16), "reset_at": now,
+                             "users": {}, "servers": {}, "offsets": {}})
+            return {"reset_at": now, "backup": os.path.basename(backup) if backup else None}
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 

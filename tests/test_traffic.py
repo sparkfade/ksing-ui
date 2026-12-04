@@ -1,7 +1,9 @@
 import tempfile
 import unittest
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from unittest.mock import patch
 
 import sbtool
 
@@ -67,3 +69,18 @@ class TrafficBillingTests(unittest.TestCase):
         self.assertEqual((server["up"], server["down"]), (12, 28))
         self.assertEqual(server["users"]["alice"]["billed"],
                          {"up": 1, "down": 8, "tracked_up": 12, "tracked_down": 28})
+
+    def test_unreadable_ledger_is_not_zero_and_can_be_rebuilt_from_backup(self):
+        fp = Path(sbtool.paths(self.base)["traffic"])
+        original = b'{"users":'
+        fp.write_bytes(original)
+        with self.assertRaises(RuntimeError):
+            sbtool.effective_usage(self.base, "alice")
+        with patch.object(sbtool.shutil, "copyfileobj", side_effect=OSError("no space")):
+            with self.assertRaises(OSError):
+                sbtool.reset_all_traffic(self.base)
+        self.assertEqual(fp.read_bytes(), original)
+        self.assertEqual(list(fp.parent.glob("traffic-backup-*")), [])
+        reset = sbtool.reset_all_traffic(self.base)
+        self.assertEqual(Path(self.base, reset["backup"]).read_bytes(), original)
+        self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 0, "down": 0})

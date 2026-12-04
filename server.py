@@ -1036,6 +1036,13 @@ def checked_user_email(users, name, value):
         raise ApiError(str(e)) from e
 
 
+def checked_proxy_password(users, name, value):
+    try:
+        return sbtool.validate_proxy_password(users, name, value)
+    except ValueError as e:
+        raise ApiError(str(e)) from e
+
+
 def connected_nodes(servers, settings, now):
     online = {}
     ttl = max(30, 2 * settings["node_heartbeat_interval"] + 10)
@@ -1156,7 +1163,7 @@ def h_users_add(ctx):
         if name in users:
             raise ApiError("用户已存在")
         users[name] = {
-            "password": pw,
+            "password": checked_proxy_password(users, name, pw),
             "email": checked_user_email(users, name, b.get("email", "")),
             "enable": True,
             "token": sbtool.gen_token(),
@@ -1191,7 +1198,7 @@ def _users_update_locked(name, b):
             u["sv"] = u.get("sv", 0) + 1  # 禁用/启用后旧会话失效
         u["enable"] = new_enable
     if b.get("password"):
-        u["password"] = b["password"]
+        u["password"] = checked_proxy_password(users, name, b["password"])
     if "panel_password" in b:
         u["panel_password_hash"] = sbtool.hash_password(b["panel_password"]) if b["panel_password"] else ""
         u["sv"] = u.get("sv", 0) + 1  # 面板密码变更后旧会话失效
@@ -1922,6 +1929,9 @@ def h_servers_update(ctx):
             servers[sid].pop("online_users", None)
             servers[sid].pop("presence_at", None)
         sbtool.save_servers(BASE, servers)
+        if not merged.get("enabled", True):
+            with _RATES_LOCK:
+                _RATES["servers"].pop(sid, None)
     if dns_changed:
         # 清理旧方案里已不在新方案的域名记录 (改名/切模式后旧记录不悬垂)
         new_names = {(f, n) for f, n, _ in sbtool.node_dns_plan(merged)}
@@ -2024,6 +2034,8 @@ def h_servers_token(ctx):
         servers[sid].pop("online_users", None)
         servers[sid].pop("presence_at", None)
         sbtool.save_servers(BASE, servers)
+        with _RATES_LOCK:
+            _RATES["servers"].pop(sid, None)
     return 200, {"ok": True, "token": token,
                  "install_command": install_command(sid, token, request_host_port(ctx.headers),
                                                   "https" if ctx.headers.get("X-Forwarded-Proto") == "https" else "http")}
@@ -2046,6 +2058,23 @@ def h_traffic(ctx):
 
 def h_traffic_rates(ctx):
     return 200, current_rates(include_history=True)
+
+
+def h_traffic_reset(ctx):
+    if ctx.body.get("confirm") != "RESET_ALL_TRAFFIC":
+        raise ApiError("需确认清零全部流量统计")
+    with PROC_LOCK:
+        check_session(ctx.user, "admin")
+        try:
+            result = sbtool.reset_all_traffic(BASE)
+        except OSError:
+            raise ApiError("无法备份或重建流量账本，未完成清零", 500) from None
+        with _RATES_LOCK:
+            _RATES["servers"].clear()
+            _RATES.pop("history", None)
+        _BUNDLE_CACHE.clear()
+        _KEY_CACHE.update(at=0, key=None)
+    return 200, {"ok": True, **result}
 
 
 # ------------------------------------------------------------------ Cloudflare DNS 同步调度
@@ -2422,6 +2451,9 @@ def h_agent_report(ctx):
     report_id = str(b.get("report_id") or "")
     if report_id and not re.fullmatch(r"[0-9a-f]{32}", report_id):
         raise ApiError("report_id 非法", 400)
+    traffic_epoch = b.get("traffic_epoch", "")
+    if not isinstance(traffic_epoch, str) or (traffic_epoch and not re.fullmatch(r"[0-9a-f]{32}", traffic_epoch)):
+        raise ApiError("流量账期标识非法", 400)
     def clean_public_ip(value):
         try:
             addr = ipaddress.ip_address(str(value or ""))
@@ -2484,40 +2516,49 @@ def h_agent_report(ctx):
         except (TypeError, ValueError):
             pass
         fields["cert_issuer"] = str(cert.get("issuer") or "")[:128]
-    touch_server(ctx.sid, **fields)
-    # 节点上报了公网 IP: dns_managed 节点据此在中控侧创建/更新 Cloudflare 记录
-    if ctx.srv.get("dns_managed") and ctx.srv.get("cert_mode") == "acme":
-        maybe_dns_sync(ctx.sid)
-    # 流量记账: 已知用户 + 近 90 天实际下发过的用户。未知名只忽略该用户，
-    # 不能让一个已删除/伪造用户名阻塞整批正常流量.
-    accounted = False
+    out = {"ok": True, "accounted": False}
     ignored = []
-    try:
-        allowed = set(sbtool.server_users(BASE, ctx.srv))
-        now = time.time()
-        history = ctx.srv.get("config_users") or {}
-        for name, ts in history.items():
-            if now - int(ts) < 90 * 86400:
-                allowed.add(str(name))
-        clean = {}
-        for name, pair in stats.items():
-            name = str(name)
-            pair = clean_traffic_pair(pair)
-            if pair is None:
-                continue
-            if name in allowed:
-                clean[name] = pair
-            else:
-                ignored.append(name)
-        applied = sbtool.add_traffic(BASE, ctx.sid, clean, report_id)
-        if applied:
-            note_report_rates(ctx.sid, clean)
-        sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)  # 维护 超额/到期/月重置
-        accounted = True
-    except Exception:
-        import traceback
-        traceback.print_exc()  # report 流量记账失败不影响心跳
-    out = {"ok": True, "accounted": accounted}
+    with PROC_LOCK:
+        # 请求体读取期间可能禁用或轮换令牌；使用提交时的授权和节点分配。
+        sid, srv, _ = auth_agent(ctx.headers)
+        if sid != ctx.sid:
+            raise ApiError("令牌无效", 401)
+        touch_server(sid, **fields)
+        try:
+            # 近 90 天下发过的用户可补报，但已经删除的用户不再进入账本。
+            users = sbtool.load_users(BASE)
+            allowed = set(sbtool.server_users(BASE, srv))
+            allowed.update(name for name, ts in (srv.get("config_users") or {}).items()
+                           if name in users and time.time() - int(ts) < 90 * 86400)
+            clean = {}
+            for name, pair in stats.items():
+                pair = clean_traffic_pair(pair)
+                if pair is None:
+                    continue
+                if name in allowed:
+                    clean[name] = pair
+                else:
+                    ignored.append(name)
+            applied = sbtool.add_traffic(BASE, sid, clean, report_id, traffic_epoch=traffic_epoch)
+            # 账本已写入；速率或状态维护失败不应让节点重传该笔。
+            out["accounted"] = True
+            if fields.get("sb_running") is False:
+                with _RATES_LOCK:
+                    _RATES["servers"].pop(sid, None)
+            elif applied and b.get("traffic_sample_ok", True) is not False:
+                note_report_rates(sid, clean)
+            sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
+        except sbtool.TrafficEpochChanged as e:
+            out["traffic_epoch"] = e.args[0]
+        except Exception:
+            import traceback
+            traceback.print_exc()  # report 流量记账失败不影响心跳
+    if srv.get("dns_managed") and srv.get("cert_mode") == "acme":
+        try:
+            maybe_dns_sync(sid)
+        except Exception:
+            import traceback
+            traceback.print_exc()  # DNS 调度失败不改变已提交的账本结果
     if ignored:
         out["ignored_users"] = sorted(ignored)[:200]
     return 200, out
@@ -2770,6 +2811,7 @@ ROUTES = [
     ("GET", r"/api/servers/([0-9a-f]{8})/config", h_servers_config, "admin"),
     ("GET", r"/api/traffic", h_traffic, "admin"),
     ("GET", r"/api/traffic/rates", h_traffic_rates, "admin"),
+    ("POST", r"/api/traffic/reset", h_traffic_reset, "admin"),
     ("GET", r"/api/system", h_system, "admin"),
     ("GET", r"/api/certs", h_certs, "admin"),
     ("GET", r"/api/agent-info", h_agent_info, "admin"),
@@ -3301,7 +3343,8 @@ def _janitor():
     while True:
         time.sleep(60)
         try:
-            sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
+            with PROC_LOCK:
+                sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
         except Exception:
             pass
 

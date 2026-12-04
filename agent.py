@@ -39,7 +39,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 MAX_AGENT_BYTES = 1024 * 1024
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
@@ -299,7 +299,9 @@ def query_traffic():
     if len(data) < 5 or data[0] != 0:
         raise H2Error("gRPC 响应为空或被压缩")
     ln = int.from_bytes(data[1:5], "big")
-    stats = decode_query_stats_response(data[5:5 + ln])
+    if ln != len(data) - 5:
+        raise H2Error("gRPC 统计响应长度不匹配")
+    stats = decode_query_stats_response(data[5:])
     out = {}
     for name, value in stats.items():
         m = re.fullmatch(r"user>>>(.+)>>>traffic>>>(uplink|downlink)", name)
@@ -401,7 +403,8 @@ def load_baseline():
         if not isinstance(data, dict):
             return None
         if isinstance(data.get("counters"), dict):
-            return {"epoch": str(data.get("epoch") or ""), "counters": data["counters"]}
+            return {"epoch": str(data.get("epoch") or ""), "counters": data["counters"],
+                    "traffic_epoch": data.get("traffic_epoch", "")}
         # 兼容旧版纯计数器基线
         return {"epoch": "", "counters": data}
     except FileNotFoundError:
@@ -410,8 +413,8 @@ def load_baseline():
         raise RuntimeError("baseline 文件损坏或不可读: %s" % e) from e
 
 
-def save_baseline(counters, epoch=""):
-    _atomic_json(BASELINE_PATH, {"epoch": epoch or "", "counters": counters})
+def save_baseline(counters, epoch="", traffic_epoch=""):
+    _atomic_json(BASELINE_PATH, {"epoch": epoch or "", "counters": counters, "traffic_epoch": traffic_epoch})
 
 
 def traffic_delta(baseline, current, epoch_changed=False):
@@ -770,22 +773,23 @@ def pull_config(state, wait=0):
             LAST_ERROR[0] = "配置校验失败: %s" % (r.stdout + r.stderr).strip()[-240:]
             log(LAST_ERROR[0])
             return None
-        if not flush_traffic_before_restart(state):
-            if singbox_running():
-                LAST_ERROR[0] = "核心仍在运行但无法读取流量统计，暂缓应用新配置以保护流量"
-                log(LAST_ERROR[0])
-                return None
-            log("核心未运行，继续应用已校验的配置")
-        os.replace(tmp, cfg_path)
+        with REPORT_LOCK:
+            if not flush_traffic_before_restart(state):
+                if singbox_running():
+                    LAST_ERROR[0] = "核心仍在运行但无法读取流量统计，暂缓应用新配置以保护流量"
+                    log(LAST_ERROR[0])
+                    return None
+                log("核心未运行，继续应用已校验的配置")
+            os.replace(tmp, cfg_path)
+            restart_singbox()
+            state["hash"] = resp["hash"]
+            save_state(state)
+            wait_stats_ready()  # 避免上报线程读到核心切换中途的计数器
     finally:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
-    restart_singbox()
-    state["hash"] = resp["hash"]
-    save_state(state)
-    wait_stats_ready()  # 等统计端口就绪, 避免紧随其后的上报查不到流量
     log("配置已更新并重启 sing-box, hash=%s" % resp["hash"][:12])
     return True
 
@@ -864,7 +868,9 @@ def flush_traffic_before_restart(state):
                 log("旧 pending 尚未确认，暂不生成新快照")
                 return False
         if not os.path.isfile(os.path.join(DIR, "config.json")) and not singbox_running():
-            return True  # 首次安装：尚无运行的核心，也没有待确认的流量
+            if load_baseline() is None:
+                save_baseline({})  # 全新核心从零计数；无需跳过第一次真实流量
+            return True
         try:
             current, epoch = _sample_traffic(required=True)
             snapshot = _build_traffic_snapshot(current, epoch)
@@ -902,8 +908,6 @@ def _query_traffic_retry(required=False):
 
 def _sample_traffic(required=False):
     """读取计数器并返回与其对应的核心代际；采样期间核心重启则重试一次。"""
-    current = None
-    epoch = ""
     for _ in (0, 1):
         epoch_before = singbox_process_epoch()
         current = _query_traffic_retry(required=required)
@@ -912,10 +916,9 @@ def _sample_traffic(required=False):
         epoch_after = singbox_process_epoch()
         if not epoch_before or not epoch_after or epoch_before == epoch_after:
             return current, epoch_after or epoch_before
-        epoch = epoch_after
     if required:
         raise RuntimeError("采样期间 sing-box 进程发生重启")
-    return current, ""
+    return None, ""
 
 
 def _build_traffic_snapshot(current, epoch):
@@ -925,6 +928,7 @@ def _build_traffic_snapshot(current, epoch):
         save_baseline(current, epoch)
         return None
     epoch_changed = bool(baseline["epoch"] and epoch and baseline["epoch"] != epoch)
+    traffic_epoch = baseline.get("traffic_epoch", "")
     stats = traffic_delta(baseline["counters"], current, epoch_changed)
     if stats:
         return {
@@ -932,9 +936,10 @@ def _build_traffic_snapshot(current, epoch):
             "stats": stats,
             "target": current,
             "epoch": epoch or baseline["epoch"],
+            "traffic_epoch": traffic_epoch,
         }
     if current != baseline["counters"] or (epoch and baseline["epoch"] != epoch):
-        save_baseline(current, epoch or baseline["epoch"])
+        save_baseline(current, epoch or baseline["epoch"], traffic_epoch)
     return None
 
 
@@ -960,17 +965,26 @@ def query_online_users():
 
 def _report(state, require_snapshot=False):
     pending = load_pending()
+    generation = (load_baseline() or {}).get("traffic_epoch", "")
+    if pending and pending.get("traffic_epoch", "") != generation and generation:
+        # 上次收到清零通知后已落盘新基线，但进程在清理旧 pending 前退出。
+        if not clear_pending():
+            raise RuntimeError("无法清理旧账期的待上报流量")
+        pending = None
     running = singbox_running()
     report_id = pending["id"] if pending else ""
     target = pending.get("target") if pending else None
     target_epoch = pending.get("epoch", "") if pending else ""
+    traffic_epoch = pending.get("traffic_epoch", "") if pending else generation
     stats = {}
+    sampled = bool(pending)
     if pending:
         # 上轮未获确认: 重试同一 ID/增量; core 新流量仍累计, 不会丢失。
         stats = pending["stats"]
     elif running or require_snapshot or os.path.isfile(os.path.join(DIR, "config.json")):
         current, epoch = _sample_traffic(required=require_snapshot)
         if current is not None:
+            sampled = True
             snapshot = _build_traffic_snapshot(current, epoch)
             if snapshot:
                 report_id = snapshot["id"]
@@ -980,6 +994,7 @@ def _report(state, require_snapshot=False):
                 save_pending(snapshot)
     body = {
         "stats": stats,
+        "traffic_sample_ok": sampled,
         "applied_hash": state.get("hash", ""),
         "agent_version": VERSION,
         "agent_update_https": IS_HTTPS,
@@ -989,6 +1004,8 @@ def _report(state, require_snapshot=False):
     }
     if report_id:
         body["report_id"] = report_id
+    if traffic_epoch:
+        body["traffic_epoch"] = traffic_epoch
     public_ips = cached_public_ips()
     body["public_ipv4"] = public_ips["ipv4"]
     body["public_ipv6"] = public_ips["ipv6"]
@@ -1006,17 +1023,33 @@ def _report(state, require_snapshot=False):
             # 采样失败不是“零连接”；继续发送心跳与流量，旧快照由面板限时淘汰。
             body["last_error"] = body["last_error"] or "无法读取节点用户连接状态"
     resp = api_json("POST", "/agent/report", body)
-    if report_id and not resp.get("accounted", True):
+    new_epoch = resp.get("traffic_epoch")
+    if resp.get("accounted") is False and isinstance(new_epoch, str) and re.fullmatch(r"[0-9a-f]{32}", new_epoch) \
+            and new_epoch != traffic_epoch:
+        # 不重启核心。以首次成功采集到的新账期计数器作为零点，丢弃旧批次。
+        if running or os.path.isfile(os.path.join(DIR, "config.json")):
+            current, epoch = _sample_traffic(required=True)
+            if current is None:
+                raise RuntimeError("面板已清零，等待成功读取新的流量基线")
+        else:
+            current, epoch = {}, ""
+        save_baseline(current, epoch, new_epoch)
+        if not clear_pending():
+            raise RuntimeError("无法清理旧账期的待上报流量")
+        LAST_ERROR[0] = ""
+        log("面板已清零全部流量，节点已重建统计基线")
+        return
+    if not resp.get("accounted", True):
         raise RuntimeError("面板暂未确认流量记账, 下轮将按原报告 ID 重试")
     LAST_ERROR[0] = ""
     if report_id:
         if isinstance(target, dict):
-            save_baseline(target, target_epoch)
+            save_baseline(target, target_epoch, traffic_epoch)
         else:
             # 兼容旧版 pending(无 target): 确认后以当前累计值建基线, 避免下轮双计
             try:
                 current, epoch = _sample_traffic(required=True)
-                save_baseline(current, epoch)
+                save_baseline(current, epoch, traffic_epoch)
             except Exception as e:  # noqa: BLE001
                 raise RuntimeError("旧格式 pending 已确认，但无法建立新基线: %s" % e) from e
         if not clear_pending():
@@ -1108,10 +1141,11 @@ def main():
             HEALTH["ok_at"] = now
         try:
             if now >= next_check:
-                if not singbox_running():
-                    log("sing-box 未运行, 拉起")
-                    restart_singbox(relaunch=True)
-                    wait_stats_ready(8)
+                with REPORT_LOCK:
+                    if not singbox_running():
+                        log("sing-box 未运行, 拉起")
+                        restart_singbox(relaunch=True)
+                        wait_stats_ready(8)
                 next_check = now + 30
         except Exception as e:  # noqa: BLE001
             log("存活检查失败: %s" % e)

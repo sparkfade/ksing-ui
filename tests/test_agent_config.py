@@ -47,6 +47,8 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertEqual(self.agent.load_state(), {"hash": "new"})
         self.get.assert_called_once_with("GET", "/agent/config?hash=&wait=0", timeout=45)
         self.sample.assert_not_called()
+        self.assertEqual(self.agent._build_traffic_snapshot({"alice": [1000, 0]}, "first-core")["stats"],
+                         {"alice": [1000, 0]})
 
     def test_first_report_sends_public_ip_without_a_stats_listener(self):
         self.enter_patch("cached_public_ips", return_value={"ipv4": "192.0.2.10", "ipv6": ""})
@@ -55,8 +57,42 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/agent/report"))
         self.assertEqual(body["public_ipv4"], "192.0.2.10")
         self.assertEqual(body["stats"], {})
+        self.assertFalse(body["traffic_sample_ok"])
         self.assertFalse(body["sb_running"])
         self.sample.assert_not_called()
+
+    def test_global_reset_rebases_and_drops_pending_only_after_successful_sampling(self):
+        self.running.return_value = True
+        self.enter_patch("cached_public_ips", return_value={"ipv4": "", "ipv6": ""})
+        self.enter_patch("query_online_users", return_value=[])
+        self.agent.save_baseline({"alice": [100, 20]}, "core")
+        pending = {"id": "a" * 32, "stats": {"alice": [50, 0]}, "target": {"alice": [150, 20]}, "epoch": "core"}
+        self.agent.save_pending(pending)
+        epoch = "b" * 32
+        self.get.return_value = {"ok": True, "accounted": False, "traffic_epoch": epoch}
+        with self.assertRaises(ConnectionRefusedError):
+            self.agent.report({})
+        self.assertEqual(self.agent.load_pending(), pending)
+        self.assertEqual(self.agent.load_baseline()["counters"], {"alice": [100, 20]})
+        self.sample.side_effect = None
+        self.sample.return_value = ({"alice": [200, 30]}, "core")
+        self.agent.report({})
+        self.assertIsNone(self.agent.load_pending())
+        self.assertEqual(self.agent.load_baseline()["traffic_epoch"], epoch)
+        self.assertEqual(self.agent.load_baseline()["counters"], {"alice": [200, 30]})
+
+        # 模拟保存新基线后、删除旧批次前进程退出。再次采样不能跳过新账期的增量。
+        self.agent.save_pending(pending)
+        self.get.return_value = {"ok": True, "accounted": True}
+        self.sample.return_value = ({"alice": [207, 34]}, "core")
+        self.agent.report({})
+        body = self.get.call_args.args[2]
+        self.assertEqual(body["traffic_epoch"], epoch)
+        self.assertEqual(body["stats"], {"alice": [7, 4]})
+        self.assertNotEqual(body["report_id"], pending["id"])
+        self.assertEqual(self.agent.load_baseline()["traffic_epoch"], epoch)
+        self.assertIsNone(self.agent.load_pending())
+        self.restart.assert_not_called()
 
     def test_failed_snapshot_only_blocks_replacement_while_core_is_running(self):
         self.live.write_text('{"old": true}')

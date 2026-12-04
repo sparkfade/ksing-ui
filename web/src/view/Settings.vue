@@ -123,6 +123,16 @@
           <Button variant="primary" :loading="savingAdmin" @click="saveAdmin">修改凭据</Button>
         </div>
       </div>
+
+      <div class="card">
+        <h3 class="card-title">流量统计维护</h3>
+        <p class="card-note muted">用于升级后的首次初始化：清零全部用户和节点的实际、计费及历史用量，以及实时吞吐曲线。先在面板数据目录备份旧账本，不删除用户、节点、额度或订阅。</p>
+        <p class="card-note muted">请先把节点 Agent 升至 1.8.0。节点从收到通知后第一次成功采样重新计数，离线节点重连后生效。旧 Agent 仍可发心跳，但升级前不会再计费。</p>
+        <div class="row foot">
+          <span v-if="resetTrafficResult" class="note muted" role="status">{{ resetTrafficResult }}</span>
+          <Button variant="danger" :loading="resettingTraffic" @click="resetTraffic">清零全部流量统计</Button>
+        </div>
+      </div>
     </template>
     <p v-else class="muted">无法读取设置。请重试，避免覆盖现有配置。</p>
   </div>
@@ -146,6 +156,8 @@ const loading = ref(true)
 const loaded = ref(false)
 const saving = ref(false)
 const savingAdmin = ref(false)
+const resettingTraffic = ref(false)
+const resetTrafficResult = ref('')
 const nodeTags = ref<string[]>([])
 const adminUser = ref('admin')
 
@@ -321,6 +333,21 @@ async function saveAdmin() {
     toast((e as Error).message, 'error')
   } finally {
     savingAdmin.value = false
+  }
+}
+
+async function resetTraffic() {
+  if (!(await confirmDialog('确定清零全部流量统计？\n所有用户的已用额度会归零，历史明细从面板移除。旧账本会先备份到服务器。此操作独立于「保存设置」。'))) return
+  resettingTraffic.value = true
+  resetTrafficResult.value = ''
+  try {
+    const result = await post<{ backup: string | null }>('/api/traffic/reset', { confirm: 'RESET_ALL_TRAFFIC' })
+    resetTrafficResult.value = result.backup ? `已清零。备份文件：${result.backup}` : '已清零，原账本不存在。'
+    toast('全部流量统计已清零', 'success')
+  } catch (e) {
+    toast((e as Error).message, 'error')
+  } finally {
+    resettingTraffic.value = false
   }
 }
 

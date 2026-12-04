@@ -147,6 +147,74 @@ class SettingsHTTPTests(unittest.TestCase):
             self.assertEqual(headers["Cache-Control"], "no-store")
             self.assertEqual(set(json.loads(body)), {"as_of", "last_sample_at", "total", "servers", "history"})
 
+    def test_anytls_password_cannot_be_shared_by_different_users(self):
+        original = sbtool.load_users(self.base)["alice"]["password"]
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin,
+                                      body={"name": "bob", "password": original})[0], 400)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin,
+                                      body={"name": "bob", "password": "different"})[0], 200)
+        self.assertEqual(self.request("PUT", "/api/users/bob", token=self.admin,
+                                      body={"password": original})[0], 400)
+        self.assertEqual(sbtool.load_users(self.base)["bob"]["password"], "different")
+
+    def test_traffic_heartbeat_without_a_sample_does_not_replace_live_rate_with_zero(self):
+        with patch.object(server, "_RATES", {"servers": {}}):
+            now = int(server.time.time())
+            with patch.object(server.time, "time", return_value=now):
+                self.presence_report(self.NODE_TOKEN, sb_running=True, traffic_sample_ok=True)
+            with patch.object(server.time, "time", return_value=now + 10):
+                self.presence_report(self.NODE_TOKEN, stats={"alice": [100, 200]},
+                                     sb_running=True, traffic_sample_ok=True)
+            with patch.object(server.time, "time", return_value=now + 20):
+                self.presence_report(self.NODE_TOKEN, sb_running=True, traffic_sample_ok=False)
+                self.assertEqual(server.current_rates()["total"],
+                                 {"rate_up": 10, "rate_down": 20, "sampled_at": (now + 10) * 1000})
+                self.presence_report(self.NODE_TOKEN, sb_running=False, traffic_sample_ok=False)
+                self.assertNotIn(self.SID, server.current_rates()["servers"])
+
+    def test_global_traffic_reset_preserves_accounts_and_rejects_old_accounting_epoch(self):
+        reset = "/api/traffic/reset"
+        confirm = {"confirm": "RESET_ALL_TRAFFIC"}
+        for token, status in ((None, 401), (self.user, 403), (self.NODE_TOKEN, 401)):
+            self.assertEqual(self.request("POST", reset, token=token, body=confirm)[0], status)
+        self.assertEqual(self.request("POST", reset, token=self.admin, body={})[0], 400)
+        self.assertEqual(self.request("PUT", "/api/users/alice", token=self.admin,
+                                      body={"traffic_limit": 30})[0], 200)
+        self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
+        old_report = {"stats": {"alice": [20, 10]}, "report_id": "f" * 32}
+        self.presence_report(self.NODE_TOKEN, **old_report)
+        self.assertEqual(self.status_of_alice(), "exhausted")
+        fp = Path(sbtool.paths(self.base)["traffic"])
+        original = fp.read_bytes()
+        prior_user = sbtool.load_users(self.base)["alice"]
+        prior_sid = sbtool.load_servers(self.base)[self.SID]
+        with patch.object(server, "_RATES", {"servers": {self.SID: {}}, "history": [{}]}):
+            status, _, body = self.request("POST", reset, token=self.admin, body=confirm)
+            self.assertEqual(status, 200)
+            self.assertEqual(server._RATES, {"servers": {}})
+        backup = Path(self.base, json.loads(body)["backup"])
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sbtool.load_users(self.base)["alice"], prior_user)
+        self.assertEqual(sbtool.load_servers(self.base)[self.SID], prior_sid)
+        self.assertTrue(sbtool.user_active(self.base, "alice", prior_user))
+        cleared = sbtool.load_traffic(self.base)
+        self.assertTrue(all(not cleared[k] for k in ("users", "servers", "offsets")))
+        epoch = cleared["traffic_epoch"]
+        self.assertRegex(epoch, r"^[a-f0-9]{32}$")
+        def post_report(body):
+            status, _, response = self.request("POST", "/agent/report", token=self.NODE_TOKEN, body=body)
+            self.assertEqual(status, 200)
+            return json.loads(response)
+        old = post_report(old_report)
+        self.assertFalse(old["accounted"])
+        self.assertEqual(old["traffic_epoch"], epoch)
+        self.assertEqual(sbtool.load_traffic(self.base), cleared)
+        fresh = {"stats": {"alice": [3, 4]}, "report_id": "b" * 32, "traffic_epoch": epoch}
+        self.assertTrue(post_report(fresh)["accounted"])
+        self.assertTrue(post_report(fresh)["accounted"])  # 网络重试不重复计费
+        self.assertEqual(sbtool.effective_usage(self.base, "alice"), {"up": 3, "down": 4})
+
     def test_node_multiplier_controls_quota_and_subscriptions_not_bandwidth(self):
         gib = 1024 ** 3
         path = "/api/servers/" + self.SID
