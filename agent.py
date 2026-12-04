@@ -14,8 +14,11 @@ ksing-ui 节点 agent (纯 Python 标准库, 无需第三方依赖)
    "stats": "127.0.0.1:18899", "pull_interval": 30, "push_interval": 10}
 """
 
+from collections import OrderedDict
+from contextlib import closing
 import hashlib
 import ipaddress
+from itertools import islice
 import json
 import os
 import re
@@ -39,7 +42,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 MAX_AGENT_BYTES = 1024 * 1024
 MAX_CLIENT_IPS = 16  # 每用户最多保留的不同来源
 MAX_REPORT_CLIENT_IPS = 16000
@@ -71,6 +74,12 @@ HEALTH = {"ok_at": time.time()}  # 看门狗: 面板通信连续失败则退出�
 LAST_ERROR = [""]  # 最近一次错误, 随上报带给面板 (列表包一层便于跨线程改写)
 REPORT_LOCK = threading.RLock()  # report 与重启前结算串行化, 防 pending 文件竞态
 _LIVE_TRAFFIC_SAMPLE = None  # 实时速率基线独立于可能重试的账本批次，只保留在内存
+_ACCESS_CV = threading.Condition()
+_ACCESS_POLICY = 0
+_ACCESS_QUEUE = OrderedDict()
+_ACCESS_SEEN = OrderedDict()
+ACCESS_BUFFER = 4096
+ACCESS_BATCH = 512
 
 
 def log(msg):
@@ -126,7 +135,8 @@ def api(method, path, body=None, timeout=30, max_bytes=None):
         elif e.code == 403:
             log("!! 节点已被面板禁用(403), 请在面板检查节点状态")
         raise
-    HEALTH["ok_at"] = time.time()  # 面板通信成功, 喂看门狗
+    if path != "/agent/access":
+        HEALTH["ok_at"] = time.time()  # 日志通道不替代配置/流量通信的看门狗
     return out
 
 
@@ -135,7 +145,7 @@ def api_json(method, path, body=None, timeout=30):
 
 
 # ------------------------------------------------------------------ 最小 HTTP/2 + gRPC 客户端
-# 仅够调用 v2ray.core.app.stats.command.StatsService/QueryStats:
+# 用于本机 StatsService 和连接事件流:
 # HPACK 全部使用 "不索引字面量" 编码; 响应只取 DATA 帧, 忽略头部帧内容
 
 class H2Error(Exception):
@@ -168,7 +178,7 @@ def _headers_block(headers):
     return out
 
 
-def grpc_call(host, port, method_path, req_body, timeout=15):
+def _grpc_data(host, port, method_path, req_body, timeout=15, secret=None):
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
         sock.settimeout(timeout)
@@ -176,14 +186,16 @@ def grpc_call(host, port, method_path, req_body, timeout=15):
         # SETTINGS: 把流级初始窗口提到最大, 避免统计量大时漏发 WINDOW_UPDATE 卡死
         sock.sendall(_frame(0x4, 0, 0, (0x4).to_bytes(2, "big") + (16777215).to_bytes(4, "big")))
         sock.sendall(_frame(0x8, 0, 0, (16777215).to_bytes(4, "big")))  # 连接级窗口
-        sock.sendall(_frame(0x1, 0x4, 1, _headers_block([  # HEADERS + END_HEADERS
+        headers = [
             (":method", "POST"), (":scheme", "http"), (":path", method_path),
             (":authority", "%s:%d" % (host, port)),
             ("content-type", "application/grpc"), ("te", "trailers"),
-        ])))
+        ]
+        if secret:
+            headers.append(("authorization", "Bearer " + secret))
+        sock.sendall(_frame(0x1, 0x4, 1, _headers_block(headers)))  # HEADERS + END_HEADERS
         msg = b"\x00" + len(req_body).to_bytes(4, "big") + req_body  # gRPC 帧: 压缩标志+长度+消息
         sock.sendall(_frame(0x0, 0x1, 1, msg))  # DATA + END_STREAM
-        data = b""
         while True:
             hdr = _read_exact(sock, 9)
             ln = int.from_bytes(hdr[0:3], "big")
@@ -194,10 +206,16 @@ def grpc_call(host, port, method_path, req_body, timeout=15):
             if typ == 0x4:  # SETTINGS
                 if not flags & 0x1:
                     sock.sendall(_frame(0x4, 0x1, 0, b""))  # ACK
+            elif typ == 0x6 and not flags & 0x1:  # PING
+                sock.sendall(_frame(0x6, 0x1, 0, payload))
             elif typ == 0x0:  # DATA
-                data += payload
-                if len(data) > 32 * 1024 * 1024:
-                    raise H2Error("响应过大")
+                if secret and ln:
+                    increment = ln.to_bytes(4, "big")
+                    sock.sendall(_frame(0x8, 0, 0, increment) + _frame(0x8, 0, 1, increment))
+                if payload:
+                    yield payload
+                if flags & 0x1:
+                    break
             elif typ == 0x1:  # HEADERS (grpc trailers)
                 if flags & 0x1:  # END_STREAM: 响应结束
                     break
@@ -205,9 +223,18 @@ def grpc_call(host, port, method_path, req_body, timeout=15):
                 raise H2Error("stream reset: %s" % payload.hex())
             elif typ == 0x7:  # GOAWAY
                 raise H2Error("goaway")
-        return data
     finally:
         sock.close()
+
+
+def grpc_call(host, port, method_path, req_body, timeout=15):
+    data = bytearray()
+    with closing(_grpc_data(host, port, method_path, req_body, timeout)) as chunks:
+        for payload in chunks:
+            data.extend(payload)
+            if len(data) > 32 * 1024 * 1024:
+                raise H2Error("响应过大")
+    return bytes(data)
 
 
 # ------------------------------------------------------------------ 最小 protobuf 编解码
@@ -752,6 +779,8 @@ def apply_agent_settings(resp):
     interval = resp.get("heartbeat_interval")
     if type(interval) is int and 5 <= interval <= 60:
         _report_interval = interval
+    policy = resp.get("access_log_since")
+    set_access_policy(policy if IS_HTTPS and type(policy) is int and policy > 0 else 0)
 
 
 def pull_config(state, wait=0):
@@ -961,13 +990,20 @@ def _source_ip(source):
     return str(getattr(ip, "ipv4_mapped", None) or ip)
 
 
-def query_user_connections():
-    """官方 CLI 在管道模式输出无表头的 TSV，只列出未关闭的连接。"""
+def presence_service():
     with open(os.path.join(DIR, "config.json"), encoding="utf-8") as f:
         services = json.load(f).get("services", [])
     svc = next((s for s in services if s.get("tag") == "ksing-presence"), None)
     if not svc or svc.get("listen") != "127.0.0.1" or not svc.get("secret"):
         return None  # 旧配置还未切换，没有快照
+    return svc
+
+
+def query_user_connections():
+    """官方 CLI 在管道模式输出无表头的 TSV，只列出未关闭的连接。"""
+    svc = presence_service()
+    if svc is None:
+        return None
     columns = "inbound,user,source" if IS_HTTPS else "inbound,user"
     result = subprocess.run(
         [BIN, "api", "connection", "list", "--columns", columns,
@@ -990,6 +1026,152 @@ def query_user_connections():
                 ips.add(ip)
                 ip_count += 1
     return {name: sorted(ips) for name, ips in users.items()}
+
+
+def _access_fields(data):
+    """只解析连接事件所需的 protobuf 字段，协议不依赖第三方包。"""
+    i = 0
+    while i < len(data):
+        key, i = pb_read_varint(data, i)
+        field, wt = key >> 3, key & 7
+        if wt == 0:
+            value, i = pb_read_varint(data, i)
+            yield field, value
+        elif wt == 2:
+            size, i = pb_read_varint(data, i)
+            if size > len(data) - i:
+                raise ValueError("连接事件字段长度非法")
+            yield field, data[i:i + size]
+            i += size
+        else:
+            i = pb_skip(data, i, wt)
+
+
+def _access_site(value):
+    if not 0 < len(value) <= 253 or "%" in value:
+        return ""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    value = value.rstrip(".").lower()
+    if value and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                     for label in value.split(".")):
+        return value
+    return ""
+
+
+def _decode_access_events(data):
+    def text(obj, key):
+        v = obj.get(key)
+        return v.decode("ascii", "replace") if isinstance(v, bytes) else ""
+
+    for field, message in _access_fields(data):
+        if field != 1 or not isinstance(message, bytes):
+            continue
+        event = dict(_access_fields(message))
+        if event.get(1, 0) not in (0, 2) or not isinstance(event.get(3), bytes):
+            continue  # 流量更新不重复计数；关闭事件可补获同一个连接
+        conn = dict(_access_fields(event[3]))
+        name, at = text(conn, 10), conn.get(12)
+        if text(conn, 2) != "anytls-in" or text(conn, 3) != "anytls" \
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or type(at) is not int:
+            continue
+        conn_id = (text(conn, 1) or text(event, 2)).replace("-", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", conn_id):
+            continue
+        target = text(conn, 7)  # 内核的 host:port，不取来源地址或完整 URL
+        host, _, _ = target.rpartition(":")
+        site = _access_site(text(conn, 8)) or _access_site(host.strip("[]"))
+        if site:
+            yield [conn_id, name, site, at]
+
+
+def _access_stream():
+    svc = presence_service()
+    if not svc:
+        return
+    path = "/daemon.StartedService/SubscribeConnections"
+    request = b"\x08" + pb_varint(5_000_000_000)  # 新建/关闭立即送达；降低无用速率更新频率
+    data = bytearray()
+    with closing(_grpc_data("127.0.0.1", svc["listen_port"], path, request, timeout=15,
+                            secret=svc["secret"])) as chunks:
+        for payload in chunks:
+            data.extend(payload)
+            while len(data) >= 5:
+                size = int.from_bytes(data[1:5], "big")
+                if data[0] != 0 or size > 8 * 1024 * 1024:
+                    raise H2Error("连接事件响应非法")
+                if len(data) < 5 + size:
+                    break
+                yield from _decode_access_events(bytes(data[5:5 + size]))
+                del data[:5 + size]
+
+
+def set_access_policy(policy, expected=None):
+    global _ACCESS_POLICY
+    with _ACCESS_CV:
+        if (expected is not None and _ACCESS_POLICY != expected) or _ACCESS_POLICY == policy:
+            return
+        _ACCESS_POLICY = policy
+        _ACCESS_QUEUE.clear()
+        _ACCESS_SEEN.clear()
+        _ACCESS_CV.notify_all()
+
+
+def queue_access_event(policy, event):
+    with _ACCESS_CV:
+        if _ACCESS_POLICY != policy:
+            return False
+        conn_id, _, _, at = event
+        if at >= policy and conn_id not in _ACCESS_SEEN:
+            if len(_ACCESS_QUEUE) >= ACCESS_BUFFER:
+                _ACCESS_QUEUE.popitem(last=False)
+            if len(_ACCESS_SEEN) >= 4 * ACCESS_BUFFER:
+                _ACCESS_SEEN.popitem(last=False)
+            _ACCESS_QUEUE[conn_id] = event
+            _ACCESS_SEEN[conn_id] = None
+            _ACCESS_CV.notify_all()
+        return True
+
+
+def access_collect_loop():
+    while True:
+        with _ACCESS_CV:
+            _ACCESS_CV.wait_for(lambda: _ACCESS_POLICY > 0)
+            policy = _ACCESS_POLICY
+        try:
+            with closing(_access_stream()) as stream:
+                for event in stream:
+                    if not queue_access_event(policy, event):
+                        break
+        except (OSError, ValueError, H2Error, KeyError, IndexError):
+            pass  # 不把目标、报文或连接元数据写到节点日志
+        time.sleep(1)
+
+
+def access_upload_loop():
+    while True:
+        with _ACCESS_CV:
+            _ACCESS_CV.wait_for(lambda: _ACCESS_POLICY > 0 and _ACCESS_QUEUE)
+            _ACCESS_CV.wait_for(lambda: not _ACCESS_POLICY or len(_ACCESS_QUEUE) >= ACCESS_BATCH, timeout=1)
+            policy = _ACCESS_POLICY
+            events = list(islice(_ACCESS_QUEUE.values(), ACCESS_BATCH))
+        if not policy or not events:
+            continue
+        try:
+            result = api_json("POST", "/agent/access", {"policy": policy, "events": events}, timeout=8)
+            if result.get("active") is False:
+                set_access_policy(0, expected=policy)
+            elif result.get("active") is True:
+                with _ACCESS_CV:
+                    if _ACCESS_POLICY == policy:
+                        for event in events:
+                            _ACCESS_QUEUE.pop(event[0], None)
+            else:
+                raise ValueError("未确认访问日志批次")
+        except (OSError, ValueError):
+            time.sleep(3)  # 重试不落盘；中控按节点与连接 ID 幂等导入
 
 
 def _sample_user_rates(sample, users):
@@ -1188,6 +1370,9 @@ def main():
         report(state)
         return
     threading.Thread(target=pull_loop, args=(state,), daemon=True).start()
+    if IS_HTTPS:
+        threading.Thread(target=access_collect_loop, daemon=True).start()
+        threading.Thread(target=access_upload_loop, daemon=True).start()
     first_push_at = time.monotonic() + 20  # 等 sing-box 就绪
     last_push = None
     next_check = 0.0

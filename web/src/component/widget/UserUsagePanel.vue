@@ -58,6 +58,14 @@
       <p v-if="scope === 'period' && data.actual === null" class="muted">上次重置未记录实际流量的起始值，下次重置后可查看完整周期数据。</p>
     </section>
 
+    <section>
+      <div class="row wrap">
+        <h4 class="detail-heading">访问日志</h4>
+        <Button small :aria-expanded="showAccess" @click="showAccess = !showAccess">{{ showAccess ? '收起访问日志' : '查看访问日志' }}</Button>
+      </div>
+      <UserAccessPanel v-if="showAccess" :name="props.name" />
+    </section>
+
     <section aria-label="各节点累计流量">
       <h4>各节点累计流量</h4>
       <p class="muted">按实际消耗排序。每个节点分别显示实际与计费累计，不随额度重置。</p>
@@ -83,6 +91,7 @@ import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import TrafficBreakdown from '@/component/widget/TrafficBreakdown.vue'
+import UserAccessPanel from '@/component/widget/UserAccessPanel.vue'
 import { fmtBytes, fmtRate, fmtTime } from '@/util/format'
 import { ApiError, get } from '@/util/request'
 import { statusLabels } from '@/util/userStatus'
@@ -92,6 +101,7 @@ const props = defineProps<{ name: string }>()
 const data = ref<UserUsage>()
 const error = ref('')
 const busy = ref(false)
+const showAccess = ref(false)
 const selection = ref<'period' | 'lifetime'>()
 const scope = computed(() => selection.value ?? (data.value?.actual === null ? 'lifetime' : 'period'))
 const used = computed(() => (data.value?.traffic.up ?? 0) + (data.value?.traffic.down ?? 0))

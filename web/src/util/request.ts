@@ -34,6 +34,6 @@ async function call<T>(method: string, url: string, body?: unknown, signal?: Abo
 }
 
 export const get = <T = unknown>(url: string, signal?: AbortSignal) => call<T>('GET', url, undefined, signal)
-export const post = <T = unknown>(url: string, body?: unknown) => call<T>('POST', url, body)
+export const post = <T = unknown>(url: string, body?: unknown, signal?: AbortSignal) => call<T>('POST', url, body, signal)
 export const put = <T = unknown>(url: string, body?: unknown) => call<T>('PUT', url, body)
 export const del = <T = unknown>(url: string, body?: unknown) => call<T>('DELETE', url, body)

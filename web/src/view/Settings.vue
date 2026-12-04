@@ -125,6 +125,16 @@
       </div>
 
       <div class="card">
+        <h3 class="card-title">访问日志</h3>
+        <div class="form-grid">
+          <div class="field-row"><Toggle v-model="form.access_log_enabled" label="记录用户访问目标" /></div>
+          <Input v-model.number="form.access_log_retention_days" label="保留天数" type="number" :min="1" :max="90"
+            hint="1–90 天，默认 7 天；缩短后过期记录自动清理" />
+        </div>
+        <p class="card-note muted">默认关闭。请在告知用户并取得适用授权后开启。只记录连接时间、节点和目标域名/IP，集中保存在中控，最多保留 50 万条；节点不保存日志文件。HTTPS Agent 1.10.0 或更高版本支持采集。</p>
+      </div>
+
+      <div class="card">
         <h3 class="card-title">流量统计维护</h3>
         <p class="card-note muted">用于升级后的首次初始化：清零全部用户和节点的实际、计费及历史用量，以及实时吞吐曲线。先在面板数据目录备份旧账本，不删除用户、节点、额度或订阅。</p>
         <p class="card-note muted">请先把节点 Agent 升至 1.8.0。节点从收到通知后第一次成功采样重新计数，离线节点重连后生效。旧 Agent 仍可发心跳，但升级前不会再计费。</p>
@@ -176,6 +186,8 @@ const form = reactive({
   node_tcp_keep_alive: 0,
   node_tcp_keep_alive_interval: 0,
   node_heartbeat_interval: 10,
+  access_log_enabled: false,
+  access_log_retention_days: 7,
   cf_account_id: '',
   cf_zone_id: '',
 })
@@ -222,6 +234,8 @@ async function load() {
       node_tcp_keep_alive: s.node_tcp_keep_alive ?? 0,
       node_tcp_keep_alive_interval: s.node_tcp_keep_alive_interval ?? 0,
       node_heartbeat_interval: s.node_heartbeat_interval ?? 10,
+      access_log_enabled: !!s.access_log_enabled,
+      access_log_retention_days: s.access_log_retention_days ?? 7,
       cf_account_id: s.cf_account_id || '',
       cf_zone_id: s.cf_zone_id || '',
     })
@@ -256,6 +270,7 @@ async function save() {
       node_tcp_keep_alive: Number(form.node_tcp_keep_alive),
       node_tcp_keep_alive_interval: Number(form.node_tcp_keep_alive_interval),
       node_heartbeat_interval: Number(form.node_heartbeat_interval),
+      access_log_retention_days: Number(form.access_log_retention_days),
     }
     if (cfToken.value.trim()) body.cf_api_token = cfToken.value.trim() // 只写不回显: 空 = 不修改
     await put('/api/settings', body)

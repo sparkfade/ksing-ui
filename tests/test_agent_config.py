@@ -148,6 +148,40 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertNotIn("user_rates", self.get.call_args.args[2])  # 没有同一代际的两次样本
         self.assertEqual(self.agent._sample_user_rates((155, "new-core", {"alice": [400, 500]}), ["alice"]), {})
 
+    def test_access_event_stream_decodes_only_destinations_and_buffers_in_memory(self):
+        def var(n):
+            return self.agent.pb_varint(n)
+        def field(k, value):
+            value = value if isinstance(value, bytes) else value.encode()
+            return var((k << 3) | 2) + var(len(value)) + value
+        def uint(k, v):
+            return var(k << 3) + var(v)
+        def msg(conn_id, *, domain="", target="192.0.2.100:443", kind=0, inbound="anytls"):
+            conn = (field(1, conn_id) + field(2, "anytls-in") + field(3, inbound) +
+                    field(6, "192.0.2.200:33209") + field(7, target) + field(8, domain) +
+                    field(10, "alice") + uint(12, 1500))
+            return field(1, uint(1, kind) + field(3, conn))
+        data = (msg("a" * 32, domain="Example.Test.") + msg("b" * 32, target="[2001:0db8::5]:443", kind=2)
+                + msg("c" * 32, domain="other.test", kind=1) + msg("d" * 32, inbound="socks")
+                + msg("e" * 32, domain="https://secret.example/path", target="invalid/path:80"))
+        entries = list(self.agent._decode_access_events(data))
+        self.assertEqual(entries, [["a" * 32, "alice", "example.test", 1500],
+                                   ["b" * 32, "alice", "2001:db8::5", 1500]])
+        self.agent.apply_agent_settings({"access_log_since": 1200})
+        with patch.object(self.agent, "ACCESS_BUFFER", 1):
+            self.assertTrue(self.agent.queue_access_event(1200, ["d" * 32, "alice", "old.example", 1000]))
+            self.assertEqual(len(self.agent._ACCESS_QUEUE), 0)
+            for event in entries + entries:  # 新建、关闭及重连快照只计一次
+                self.assertTrue(self.agent.queue_access_event(1200, event))
+            self.assertEqual(list(self.agent._ACCESS_QUEUE.values()), [entries[-1]])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["agent.json", "agent.py"])
+        self.agent.apply_agent_settings({"access_log_since": 0})
+        self.assertEqual(len(self.agent._ACCESS_QUEUE), 0)
+        self.assertFalse(self.agent.queue_access_event(1200, entries[0]))
+        with patch.object(self.agent, "IS_HTTPS", False):
+            self.agent.apply_agent_settings({"access_log_since": 1500})
+        self.assertEqual(self.agent._ACCESS_POLICY, 0)
+
     def test_failed_snapshot_only_blocks_replacement_while_core_is_running(self):
         self.live.write_text('{"old": true}')
         state = {"hash": "old"}

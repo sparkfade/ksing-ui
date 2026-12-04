@@ -246,6 +246,8 @@ export interface Settings {
   node_tcp_keep_alive: number
   node_tcp_keep_alive_interval: number
   node_heartbeat_interval: number
+  access_log_enabled: boolean
+  access_log_retention_days: number
   cf_token_set?: boolean
   cf_account_id?: string
   cf_zone_id?: string

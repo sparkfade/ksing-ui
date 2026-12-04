@@ -12,6 +12,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+import access_logs
 import sbtool
 import server
 import subscription_templates
@@ -207,6 +208,102 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/users", token=self.admin,
                                       body={"name": "alice"})[0], 200)
         self.assertEqual(connections(), [])
+
+    def test_access_logs_are_opt_in_admin_only_and_count_separately_by_node(self):
+        path, upload = "/api/users/alice/access", "/agent/access"
+        def view(**filters):
+            code, headers, data = self.request("POST", path, token=self.admin, body=filters)
+            self.assertEqual(code, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            return json.loads(data)
+        def send(token, policy, entries):
+            code, _, data = self.request("POST", upload, token=token, body={"policy": policy, "events": entries})
+            self.assertEqual(code, 200)
+            return json.loads(data)
+        for token, code in ((None, 401), (self.user, 403), (self.NODE_TOKEN, 401)):
+            self.assertEqual(self.request("POST", path, token=token, body={})[0], code)
+        self.assertEqual(self.request("POST", upload, token=self.user, body={"policy": 0, "events": []})[0], 401)
+        self.assertFalse(view()["enabled"])
+        self.assertEqual(view()["retention_days"], 7)
+        self.assertEqual(send(self.NODE_TOKEN, 0, []), {"stored": 0, "active": False})
+        for settings in ({"access_log_enabled": "yes"}, {"access_log_retention_days": True},
+                         {"access_log_retention_days": 0}, {"access_log_retention_days": 91}):
+            self.assertEqual(self.save_settings(**settings)[0], 400)
+
+        users = sbtool.load_users(self.base)
+        users["bob"] = {"password": "fixture-second"}
+        sbtool.save_users(self.base, users)
+        nodes = sbtool.load_servers(self.base)
+        sid, token = "dead2345", "b" * 64
+        nodes[self.SID].update(users_mode="selected", users=["alice"])
+        nodes[sid] = {**nodes[self.SID], "name": "second", "token_hash": sbtool.hash_server_token(token)}
+        sbtool.save_servers(self.base, nodes)
+        self.assertEqual(self.save_settings(access_log_enabled=True, access_log_retention_days=3)[0], 200)
+        policy = sbtool.get_settings(self.base)["access_log_since"]
+        cfg = json.loads(self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])
+        self.assertEqual(cfg["access_log_since"], policy)
+        self.assertNotIn("access_log_since", json.loads(self.request("GET", "/api/settings", token=self.admin)[2]))
+        first = [["a" * 32, "alice", "Example.Test.", policy], ["b" * 32, "alice", "example.test", policy + 1]]
+        invalid = [["c" * 32, "bob", "example.test", policy], ["d" * 32, "alice", "https://example.test/private", policy],
+                   ["e" * 32, "alice", "example.test", policy - 1]]
+        self.assertEqual(send(self.NODE_TOKEN, policy, first + invalid)["stored"], 2)
+        self.assertEqual(send(self.NODE_TOKEN, policy, first)["stored"], 0)
+        self.assertEqual(send(token, policy, first[:1])["stored"], 1)
+        self.assertEqual(view()["rows"], [{"node": self.SID, "site": "example.test", "count": 2, "at": policy + 1},
+                                         {"node": sid, "site": "example.test", "count": 1, "at": policy}])
+        self.assertEqual(len(view(view="events", node=self.SID, site="Example.Test")["rows"]), 2)
+        self.assertNotIn("example.test", self.request("GET", "/api/me", token=self.user)[2])
+        self.assertTrue((Path(self.base) / access_logs.FILENAME).is_file())
+        self.assertEqual(self.save_settings(access_log_enabled=False)[0], 200)
+        self.assertFalse(send(self.NODE_TOKEN, policy, first)["active"])
+        self.assertEqual(len(view()["rows"]), 2)  # 暂停收集不清空尚未过期的历史
+        self.assertEqual(self.save_settings(access_log_enabled=True, access_log_retention_days=1)[0], 200)
+        self.assertFalse(send(self.NODE_TOKEN, policy, first)["active"])
+        with patch.object(server.time, "time", return_value=(policy + 2 * access_logs.DAY_MS) / 1000):
+            self.assertEqual(view()["rows"], [])
+        self.assertEqual(self.request("DELETE", "/api/users/alice", token=self.admin)[0], 200)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "alice"})[0], 200)
+        self.assertEqual(view()["rows"], [])  # 同名新账号不继承日志
+
+    def test_outbound_probe_has_no_tcp_only_success_path(self):
+        sbtool.save_json(sbtool.paths(self.base)["nodes"], {"sample": {
+            "type": "anytls", "server": "192.0.2.10", "server_port": 443,
+            "password": "fixture-password", "sni": "example.test"}})
+        path = "/api/nodes/sample/test"
+        self.assertEqual(self.request("POST", path, token=self.user, body={})[0], 403)
+        with patch.object(server, "find_singbox", return_value=""), \
+                patch.object(server, "socket") as net:
+            status, _, data = self.request("POST", path, token=self.admin, body={})
+            net.create_connection.assert_not_called()
+            net.socket.assert_not_called()
+        self.assertEqual(status, 200)
+        result = json.loads(data)
+        self.assertFalse(result["ok"])
+        self.assertIn("缺少 sing-box", result["error"])
+
+    def test_outbound_probe_requires_exact_microsoft_response_over_the_local_tunnel(self):
+        self.assertEqual(server.PROBE_URL, "http://www.msftconnecttest.com/connecttest.txt")
+        cases = ((200, b"Microsoft Connect Test", True), (200, b"captive portal", False),
+                 (200, b"Microsoft Connect Test!", False), (302, b"Microsoft Connect Test", False),
+                 (204, b"", False))
+        for status, body, ok in cases:
+            with self.subTest(status=status, body=body), patch.object(server.http.client, "HTTPConnection") as connect:
+                client = connect.return_value
+                reply = client.getresponse.return_value.__enter__.return_value
+                reply.status, reply.read.return_value = status, body
+                self.assertEqual(server._probe_through_local(23456, "local-only")["ok"], ok)
+                connect.assert_called_once_with("127.0.0.1", 23456, timeout=12)
+                client.set_tunnel.assert_called_once_with("www.msftconnecttest.com", 80, headers={
+                    "Proxy-Authorization": "Basic " + base64.b64encode(b"test-ksing:local-only").decode("ascii"),
+                })
+                client.request.assert_called_once_with("GET", "/connecttest.txt", headers={
+                    "Host": "www.msftconnecttest.com", "Connection": "close",
+                })
+                client.close.assert_called_once()
+                if status == 200:
+                    reply.read.assert_called_once_with(len(server.PROBE_TEXT) + 1)
+                else:
+                    reply.read.assert_not_called()
 
     def test_throughput_endpoint_is_admin_only_and_skips_ledger(self):
         url = "/api/traffic/rates"

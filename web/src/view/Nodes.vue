@@ -7,7 +7,7 @@
       <Button :loading="testingAll" @click="testAll">全部测试</Button>
       <Button variant="primary" @click="openAdd">添加节点</Button>
     </div>
-    <p class="page-sub">出站节点（Shadowsocks / AnyTLS），供分流规则与默认出口选择；改动实时下发到各服务器节点。</p>
+    <p class="page-sub">出站节点供分流规则与默认出口选择。测试由中控临时启动 test-ksing，经该出站请求微软连通性检测页面并校验正文。</p>
 
     <div class="card">
       <Spinner v-if="loading" />
@@ -50,7 +50,7 @@
                 <template v-if="tests[tag]">
                   <span v-if="tests[tag].loading" class="muted">测试中…</span>
                   <span v-else-if="tests[tag].ok" class="test-ok" :title="tests[tag].detail || ''">
-                    ✓ {{ tests[tag].latency_ms }}ms<span v-if="tests[tag].mode === 'tcp'" class="test-weak"> (探活)</span>
+                    ✓ {{ tests[tag].latency_ms }}ms
                   </span>
                   <span v-else class="test-fail" :title="tests[tag].error">✗ 失败</span>
                 </template>
@@ -352,7 +352,6 @@ interface TestResult {
   loading: boolean
   ok?: boolean
   latency_ms?: number
-  mode?: string
   detail?: string
   error?: string
 }
@@ -369,7 +368,7 @@ async function testNode(tag: string) {
       [tag]: { ...r, loading: false },
     }
     if (r.ok) {
-      toast(`${tag}: 可用, ${r.latency_ms}ms${r.mode === 'tcp' ? ' (仅探活)' : ''}`, 'success')
+      toast(`${tag}: 经代理连接成功，${r.latency_ms} ms`, 'success')
     } else {
       toast(`${tag}: ${r.error}`, 'error')
     }
@@ -502,8 +501,4 @@ onMounted(load)
   cursor: help;
 }
 
-.test-weak {
-  opacity: 0.7;
-  font-size: 11px;
-}
 </style>

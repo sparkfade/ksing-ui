@@ -19,27 +19,25 @@ from collections import deque
 import functools
 import hashlib
 import html
+import http.client
 import json
 import hmac
 import ipaddress
 import mimetypes
 import os
-import random
 import re
 import secrets
 import shlex
 import shutil
 import signal
 import socket
-import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # C/POSIX locale 的主机 stdout 是 latin-1, 中文输出会崩; 强制 UTF-8
@@ -50,6 +48,7 @@ for _f in (sys.stdout, sys.stderr):
         pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import access_logs  # noqa: E402
 import sbtool  # noqa: E402
 import subscription_templates  # noqa: E402
 
@@ -856,14 +855,21 @@ def h_nodes_del(ctx):
 # ---- 出站测活
 
 SB_BIN_CANDIDATES = ("sing-box", "/usr/local/bin/sing-box", "/usr/bin/sing-box",
-                     "/opt/sing-box/sing-box")
+                      "/opt/sing-box/sing-box")
+PROBE_URL = "http://www.msftconnecttest.com/connecttest.txt"
+PROBE_TEXT = b"Microsoft Connect Test"
+PROBE_SLOTS = threading.BoundedSemaphore(2)
 
 
 def find_singbox():
-    """面板本机可用的 sing-box 二进制 (有则做真连接测试)"""
-    for c in SB_BIN_CANDIDATES:
+    """优先使用面板安装时打包、与本机架构匹配的核心。"""
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "amd64": "amd64", "arm64": "arm64"}.get(os.uname().machine)
+    candidates = SB_BIN_CANDIDATES
+    if arch:
+        candidates = (os.path.abspath(os.path.join(BASE, "bin", f"sing-box-linux-{arch}")),) + candidates
+    for c in candidates:
         try:
-            p = shutil.which(c) if "/" not in c else (c if os.access(c, os.X_OK) else None)
+            p = shutil.which(c) if "/" not in c else (c if os.path.isfile(c) and os.access(c, os.X_OK) else None)
         except OSError:
             p = None
         if p:
@@ -871,96 +877,74 @@ def find_singbox():
     return ""
 
 
-def _err_str(e):
-    s = str(e) or e.__class__.__name__
-    return s[:200]
+def _probe_through_local(port, password):
+    target = urllib.parse.urlsplit(PROBE_URL)
+    auth = base64.b64encode(("test-ksing:" + password).encode()).decode("ascii")
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=12)
+    try:
+        start = time.monotonic()
+        client.set_tunnel(target.hostname, target.port or 80, headers={"Proxy-Authorization": "Basic " + auth})
+        client.request("GET", target.path, headers={"Host": target.netloc, "Connection": "close"})
+        with client.getresponse() as resp:
+            if resp.status != 200:
+                return {"ok": False, "mode": "proxy", "error": "探测站点返回非预期 HTTP 状态码 %d" % resp.status}
+            if resp.read(len(PROBE_TEXT) + 1) != PROBE_TEXT:
+                return {"ok": False, "mode": "proxy", "error": "探测站点正文与 Microsoft Connect Test 不一致"}
+        latency = int((time.monotonic() - start) * 1000)
+        return {"ok": True, "mode": "proxy", "latency_ms": latency, "detail": "经 test-ksing 收到 Microsoft Connect Test"}
+    finally:
+        client.close()
 
 
-def _test_via_singbox(sb_bin, tag, node):
-    """真连接测试: 临时 sing-box (mixed 代理) + 该出站, 经代理请求 generate_204"""
-    port = random.randint(20000, 60000)
+def _test_via_singbox(sb_bin, node):
+    """通过隔离的 test-ksing 建立真实代理连接，不读取系统代理环境，也不直连兜底。"""
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    password = secrets.token_urlsafe(24)
     cfg = {
         "log": {"level": "error"},
-        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
-        "outbounds": [sbtool.node_outbound(tag, node), {"type": "direct", "tag": "direct"}],
-        "route": {"rules": [], "final": tag},
+        "dns": {"servers": [{"type": "local", "tag": "system"}], "final": "system"},
+        "inbounds": [{"type": "mixed", "tag": "test-ksing-in", "listen": "127.0.0.1", "listen_port": port,
+                      "users": [{"username": "test-ksing", "password": password}]}],
+        "outbounds": [sbtool.node_outbound("test-ksing", node)],
+        "route": {"final": "test-ksing", "default_domain_resolver": "system"},
     }
-    with tempfile.TemporaryDirectory(prefix="ksing-test-") as td:
+    with tempfile.TemporaryDirectory(prefix="test-ksing-") as td:
         cfgp = os.path.join(td, "cfg.json")
-        with open(cfgp, "w") as f:
+        with os.fdopen(os.open(cfgp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
             json.dump(cfg, f)
-        proc = subprocess.Popen([sb_bin, "run", "-c", cfgp, "-D", td],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            deadline = time.time() + 8
-            while time.time() < deadline:
+            proc = subprocess.Popen([sb_bin, "run", "-c", cfgp, "-D", td],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return {"ok": False, "mode": "proxy", "error": "无法启动中控的 test-ksing 核心"}
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    err = (proc.stderr.read() or b"").decode(errors="replace").strip()
-                    return {"ok": False, "mode": "proxy",
-                            "error": "sing-box 启动失败: %s" % err[-160:]}
+                    return {"ok": False, "mode": "proxy", "error": "test-ksing 启动失败，请检查核心和出站配置"}
                 try:
-                    s = socket.create_connection(("127.0.0.1", port), timeout=1)
-                    s.close()
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        pass
                     break
                 except OSError:
-                    time.sleep(0.2)
+                    time.sleep(0.1)
             else:
-                return {"ok": False, "mode": "proxy", "error": "代理端口就绪超时"}
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({
-                "http": "http://127.0.0.1:%d" % port,
-                "https": "http://127.0.0.1:%d" % port}))
-            t1 = time.time()
-            req = urllib.request.Request("http://www.gstatic.com/generate_204",
-                                         headers={"User-Agent": "curl/8.0"})
-            with opener.open(req, timeout=15) as resp:
-                code = resp.status
-            latency = int((time.time() - t1) * 1000)
-            if code == 204:
-                return {"ok": True, "mode": "proxy", "latency_ms": latency}
-            return {"ok": False, "mode": "proxy", "error": "HTTP 状态码 %d" % code}
-        except urllib.error.HTTPError as e:
-            if e.code == 502:
-                return {"ok": False, "mode": "proxy",
-                        "error": "出站连接失败 (节点不可达或认证被拒)"}
-            return {"ok": False, "mode": "proxy", "error": "HTTP %d: %s" % (e.code, e.reason)}
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "mode": "proxy", "error": _err_str(e)}
+                return {"ok": False, "mode": "proxy", "error": "test-ksing 启动超时"}
+            return _probe_through_local(port, password)
+        except TimeoutError:
+            return {"ok": False, "mode": "proxy", "error": "经该出站访问探测站点超时"}
+        except (OSError, http.client.HTTPException):
+            return {"ok": False, "mode": "proxy", "error": "代理连接失败，请检查节点可达性、认证、证书及出站网络"}
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001
-                proc.kill()
-
-
-def _test_tcp(tag, node):
-    """无 sing-box 时的降级探活: TCP 可达 (+anytls TLS 握手与证书信息)"""
-    server, port = node["server"], int(node.get("server_port") or 0)
-    try:
-        t1 = time.time()
-        s = socket.create_connection((server, port), timeout=5)
-        latency = int((time.time() - t1) * 1000)
-        detail = "TCP 可达"
-        if node.get("type") == "anytls":
-            ctx = ssl.create_default_context()
-            sni = node.get("sni") or server
-            if node.get("insecure"):
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            with ctx.wrap_socket(s, server_hostname=sni) as ss:
-                cert = ss.getpeercert()
-                if cert:
-                    cn = next((x[1] for x in cert.get("subject", ())
-                               if x[0] == "commonName"), "-")
-                    detail = "TLS 握手成功, CN=%s, 有效期至 %s" % (cn, cert.get("notAfter", "-"))
-                else:
-                    detail = "TLS 握手成功 (未验证证书)"
-        else:
-            s.close()
-        return {"ok": True, "mode": "tcp", "latency_ms": latency, "detail": detail,
-                "hint": "面板未安装 sing-box, 仅做 TCP/TLS 探活 (验证不了代理认证)"}
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "mode": "tcp", "error": _err_str(e)}
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
 
 def h_nodes_test(ctx):
@@ -969,9 +953,14 @@ def h_nodes_test(ctx):
     if tag not in nodes:
         raise ApiError("节点不存在", 404)
     sb_bin = find_singbox()
-    if sb_bin:
-        return 200, _test_via_singbox(sb_bin, tag, nodes[tag])
-    return 200, _test_tcp(tag, nodes[tag])
+    if not sb_bin:
+        return 200, {"ok": False, "mode": "proxy", "error": "中控缺少 sing-box 核心，无法验证真实连接"}
+    if not PROBE_SLOTS.acquire(blocking=False):
+        raise ApiError("测试任务已满，请稍后重试", 429)
+    try:
+        return 200, _test_via_singbox(sb_bin, nodes[tag])
+    finally:
+        PROBE_SLOTS.release()
 
 
 def h_nodes_import(ctx):
@@ -1219,6 +1208,40 @@ def h_user_usage(ctx):
     }
 
 
+def access_log_cutoff(settings, now_ms):
+    return now_ms - settings["access_log_retention_days"] * access_logs.DAY_MS
+
+
+def h_user_access(ctx):
+    name = ctx.match.group(1)
+    user = sbtool.load_users(BASE).get(name)
+    if user is None:
+        raise ApiError("用户不存在", 404)
+    view = ctx.body.get("view", "sites")
+    node = ctx.body.get("node", "")
+    site = ctx.body.get("site", "")
+    page = ctx.body.get("page", 1)
+    if view not in ("sites", "events") or type(page) is not int or not 1 <= page <= 10000:
+        raise ApiError("日志视图或页码非法")
+    if not isinstance(node, str) or (node and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", node)):
+        raise ApiError("节点标识非法")
+    if site != "":
+        site = access_logs.site_name(site)
+        if not site:
+            raise ApiError("请输入域名或 IP，不包含协议、路径或端口")
+    settings = sbtool.get_settings(BASE)
+    cutoff = access_log_cutoff(settings, int(time.time() * 1000))
+    try:
+        rows, log_nodes, more = access_logs.query(BASE, access_logs.account_key(name, user),
+                                                  cutoff, node, site, view, page)
+    except (OSError, sqlite3.Error):
+        raise ApiError("暂时无法读取访问日志", 503) from None
+    servers = sbtool.load_servers(BASE)
+    return 200, {"enabled": settings["access_log_enabled"], "retention_days": settings["access_log_retention_days"],
+                 "nodes": [{"sid": sid, "name": servers.get(sid, {}).get("name", "已删除节点 · " + sid)}
+                           for sid in log_nodes], "rows": rows, "has_more": more}
+
+
 def h_users_add(ctx):
     b = ctx.body
     name = (b.get("name") or "").strip()
@@ -1248,6 +1271,8 @@ def h_users_add(ctx):
             "expire_at": expire_at,
             "reset_day": reset_day,
             "created_at": int(time.time()),
+            "access_log_id": secrets.token_hex(16),
+            "access_log_created_ms": int(time.time() * 1000),
         }
         sbtool.save_users(BASE, users)
     return 200, {"ok": True, "password": pw}
@@ -1653,6 +1678,7 @@ SETTINGS_EDITABLE = ("final", "host", "sni",
                      "sub_host", "sub_port", "sub_path", "sub_user_agents",
                      "node_padding_scheme", "node_tcp_keep_alive",
                      "node_tcp_keep_alive_interval", "node_heartbeat_interval",
+                     "access_log_enabled", "access_log_retention_days",
                      "cf_api_token", "cf_account_id", "cf_zone_id")
 
 
@@ -1698,6 +1724,7 @@ def h_settings_put(ctx):
         raw = sbtool.load_json_strict(sbtool.paths(BASE)["settings"], {})
         old_cf_token = raw.get("cf_api_token") or ""
         old_cf_account = raw.get("cf_account_id") or ""
+        was_logging = raw.get("access_log_enabled") is True
         for k in SETTINGS_EDITABLE:
             if k in b:
                 v = b[k]
@@ -1744,6 +1771,10 @@ def h_settings_put(ctx):
                 if k == "node_heartbeat_interval":
                     if type(v) is not int or not 5 <= v <= 60:
                         raise ApiError("Agent 心跳间隔必须为 5–60 秒的整数")
+                if k == "access_log_enabled" and type(v) is not bool:
+                    raise ApiError("访问日志开关需为布尔值")
+                if k == "access_log_retention_days" and (type(v) is not int or not 1 <= v <= 90):
+                    raise ApiError("日志保留天数必须为 1–90 的整数")
                 if k == "cf_api_token":
                     v = str(v).strip()
                     if v and not re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", v):
@@ -1757,6 +1788,8 @@ def h_settings_put(ctx):
                     if v and not re.fullmatch(r"[0-9a-f]{32}", v):
                         raise ApiError("Cloudflare Zone ID 应为 32 位十六进制")
                 raw[k] = v
+        if raw.get("access_log_enabled") is True and (not was_logging or not raw.get("access_log_since")):
+            raw["access_log_since"] = max(int(time.time() * 1000), (raw.get("access_log_since") or 0) + 1)
         if (raw.get("cf_api_token") or "") != old_cf_token \
                 or (raw.get("cf_account_id") or "") != old_cf_account:
             sbtool._CF_ZONE_CACHE.clear()  # 换账号后 zone 归属可能完全不同
@@ -2407,7 +2440,9 @@ def h_agent_config(ctx):
         if sid != ctx.sid:
             raise ApiError("令牌无效", 401)
         touch_server(ctx.sid, last_seen=int(time.time()))
-    agent_meta = {"heartbeat_interval": sbtool.get_settings(BASE)["node_heartbeat_interval"]}
+    settings = sbtool.get_settings(BASE)
+    agent_meta = {"heartbeat_interval": settings["node_heartbeat_interval"],
+                  "access_log_since": settings["access_log_since"] if settings["access_log_enabled"] else 0}
     if srv.get("agent_auto_update", True):
         version, digest, _ = agent_release()
         if digest:
@@ -2648,6 +2683,44 @@ def h_agent_report(ctx):
     if ignored:
         out["ignored_users"] = sorted(ignored)[:200]
     return 200, out
+
+
+def h_agent_access(ctx):
+    events = ctx.body.get("events")
+    policy = ctx.body.get("policy")
+    if not isinstance(events, list) or len(events) > access_logs.MAX_BATCH or type(policy) is not int:
+        raise ApiError("日志批次非法")
+    with PROC_LOCK:
+        sid, srv, _ = auth_agent(ctx.headers)
+        if sid != ctx.sid:
+            raise ApiError("令牌无效", 401)
+        settings = sbtool.get_settings(BASE)
+        if not settings["access_log_enabled"] or policy <= 0 or policy != settings["access_log_since"]:
+            return 200, {"stored": 0, "active": False}
+        now = int(time.time() * 1000)
+        cutoff = max(policy, access_log_cutoff(settings, now))
+        users = sbtool.load_users(BASE)
+        mode = srv["users_mode"]
+        allowed = set(users) if mode == "all" else set(srv["users"]) & users.keys() if mode == "selected" else set()
+        rows = []
+        for entry in events:
+            if not isinstance(entry, list) or len(entry) != 4:
+                continue
+            conn, name, target, at = entry
+            if not isinstance(name, str) or name not in allowed or not isinstance(conn, str) \
+                    or not re.fullmatch(r"[0-9a-f]{32}", conn) or type(at) is not int or not cutoff <= at <= now + 300_000:
+                continue
+            user = users[name]
+            if at < (user.get("access_log_created_ms") or (user.get("created_at") or 0) * 1000):
+                continue
+            site = access_logs.site_name(target)
+            if site:
+                rows.append((sid, conn, access_logs.account_key(name, user), site, at))
+        try:
+            stored = access_logs.write(BASE, rows)
+        except (OSError, sqlite3.Error):
+            raise ApiError("访问日志暂不可写", 503) from None
+    return 200, {"stored": stored, "active": True}
 
 
 def h_agent_node_meta(ctx):
@@ -2904,6 +2977,7 @@ ROUTES = [
     ("GET", r"/api/users", h_users_list, "admin"),
     ("GET", r"/api/users/status", h_users_status, "admin"),
     ("GET", r"/api/users/([^/]+)/usage", h_user_usage, "admin"),
+    ("POST", r"/api/users/([^/]+)/access", h_user_access, "admin"),  # 目标过滤条件不出现在反代访问日志 URL
     ("POST", r"/api/users", h_users_add, "admin"),
     ("PUT", r"/api/users/([^/]+)", h_users_update, "admin"),
     ("PUT", r"/api/users/([^/]+)/servers", h_users_servers, "admin"),
@@ -3421,6 +3495,7 @@ AGENT_ROUTES = [  # Bearer 节点 token 认证
     ("GET", r"/agent/binary/(amd64|arm64)", h_agent_binary),
     ("GET", r"/agent/agent\.py", h_agent_agentpy),
     ("POST", r"/agent/report", h_agent_report),
+    ("POST", r"/agent/access", h_agent_access),
 ]
 
 
@@ -3437,6 +3512,11 @@ def _janitor():
                         del _LIVE_USERS[sid]
                 sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
         except Exception:
+            pass
+        try:
+            settings = sbtool.get_settings(BASE)
+            access_logs.prune(BASE, access_log_cutoff(settings, int(time.time() * 1000)))
+        except (OSError, RuntimeError, sqlite3.Error):
             pass
 
 

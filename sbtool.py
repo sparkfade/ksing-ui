@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -227,6 +227,9 @@ DEFAULT_SETTINGS = {
     "node_tcp_keep_alive": 0,           # 秒；0 使用核心默认
     "node_tcp_keep_alive_interval": 0,  # 秒；0 使用核心默认
     "node_heartbeat_interval": 10,      # agent 流量与状态上报间隔（秒）
+    "access_log_enabled": False,
+    "access_log_retention_days": 7,
+    "access_log_since": 0,             # 最近一次开始收集的毫秒时间，同时区分上报批次
     # ---- ksing-ui 面板 ----
     "panel_listen": "::",      # 面板监听地址
     "panel_port": 8080,        # 面板端口
@@ -887,6 +890,7 @@ def cmd_user(args):
             "panel_password_hash": hash_password(args.panel_password) if args.panel_password else "",
             "email": email or "",
             "note": args.note or "", "created_at": int(time.time()),
+            "access_log_id": secrets.token_hex(16), "access_log_created_ms": int(time.time() * 1000),
         }
         save_users(base, users)
         print("已添加用户 %s, 密码: %s, 订阅 token: %s" % (args.name, pw, users[args.name]["token"]))
