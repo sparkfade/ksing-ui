@@ -64,7 +64,7 @@ class ConfigApplyTests(unittest.TestCase):
     def test_global_reset_rebases_and_drops_pending_only_after_successful_sampling(self):
         self.running.return_value = True
         self.enter_patch("cached_public_ips", return_value={"ipv4": "", "ipv6": ""})
-        self.enter_patch("query_online_users", return_value=[])
+        self.enter_patch("query_user_connections", return_value={})
         self.agent.save_baseline({"alice": [100, 20]}, "core")
         pending = {"id": "a" * 32, "stats": {"alice": [50, 0]}, "target": {"alice": [150, 20]}, "epoch": "core"}
         self.agent.save_pending(pending)
@@ -93,6 +93,60 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertEqual(self.agent.load_baseline()["traffic_epoch"], epoch)
         self.assertIsNone(self.agent.load_pending())
         self.restart.assert_not_called()
+
+    def test_connection_snapshot_keeps_only_distinct_client_ips_from_anytls(self):
+        self.live.write_text(json.dumps({"services": [{"tag": "ksing-presence", "listen": "127.0.0.1",
+                                                      "listen_port": 18900, "secret": "fixture"}]}))
+        output = "\n".join([
+            "anytls/anytls-in\talice\t192.0.2.3:2586",
+            "anytls/anytls-in\talice\t[::ffff:192.0.2.3]:2587",
+            "anytls/anytls-in\talice\t[2001:db8::1]:2588",
+            "anytls/anytls-in\tbob\tbad.example:2589",
+            "anytls/anytls-in\tunknown/user\t192.0.2.4:2590",
+            "direct/other\tunrelated\t192.0.2.5:2591",
+        ])
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)) as run:
+            self.assertEqual(self.agent.query_user_connections(),
+                             {"alice": ["192.0.2.3", "2001:db8::1"], "bob": []})
+            self.assertIn("inbound,user,source", run.call_args.args[0])
+        with patch.object(self.agent, "IS_HTTPS", False), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)) as run:
+            self.assertEqual(self.agent.query_user_connections(), {"alice": [], "bob": []})
+            self.assertIn("inbound,user", run.call_args.args[0])
+
+    def test_user_rates_use_only_fresh_core_samples_and_not_pending_batches(self):
+        self.running.return_value = True
+        self.enter_patch("cached_public_ips", return_value={"ipv4": "", "ipv6": ""})
+        self.enter_patch("query_user_connections", return_value={"alice": ["192.0.2.3"], "idle": []})
+        self.sample.side_effect = None
+        self.sample.return_value = ({"alice": [100, 200]}, "core")
+        with patch.object(self.agent.time, "monotonic", return_value=100):
+            self.agent.report({})
+        first = self.get.call_args.args[2]
+        self.assertEqual(first["online_users"], ["alice", "idle"])
+        self.assertEqual(first["client_ips"], {"alice": ["192.0.2.3"]})
+        self.assertNotIn("user_rates", first)
+
+        self.agent.save_pending({"id": "a" * 32, "stats": {"alice": [900, 900]},
+                                 "target": {"alice": [100, 200]}, "epoch": "core"})
+        with patch.object(self.agent.time, "monotonic", return_value=105):
+            self.agent.report({})
+        retry = self.get.call_args.args[2]
+        self.assertEqual(retry["stats"], {"alice": [900, 900]})
+        self.assertNotIn("user_rates", retry)
+        self.assertEqual(self.sample.call_count, 1)
+
+        self.sample.return_value = ({"alice": [250, 250]}, "core")
+        with patch.object(self.agent.time, "monotonic", return_value=110):
+            self.agent.report({})
+        next_report = self.get.call_args.args[2]
+        self.assertEqual(next_report["stats"], {"alice": [150, 50]})
+        self.assertEqual(next_report["user_rates"], {"alice": [15, 5], "idle": [0, 0]})
+        self.sample.return_value = ({"alice": [260, 300]}, "new-core")
+        with patch.object(self.agent.time, "monotonic", return_value=115):
+            self.agent.report({})
+        self.assertNotIn("user_rates", self.get.call_args.args[2])  # 没有同一代际的两次样本
+        self.assertEqual(self.agent._sample_user_rates((155, "new-core", {"alice": [400, 500]}), ["alice"]), {})
 
     def test_failed_snapshot_only_blocks_replacement_while_core_is_running(self):
         self.live.write_text('{"old": true}')

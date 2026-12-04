@@ -45,7 +45,13 @@ export interface UserInfo {
 }
 
 export type UserStatus = 'online' | 'offline' | 'expired' | 'exhausted' | 'disabled'
-export type ListedUser = UserInfo & { status: UserStatus }
+export interface UserLiveStatus {
+  status: UserStatus
+  traffic: TrafficStat
+  rate: TrafficStat | null
+  rate_partial: boolean
+}
+export type ListedUser = UserInfo & UserLiveStatus
 export interface UserUsage {
   name: string
   status: UserStatus
@@ -58,7 +64,7 @@ export interface UserUsage {
   reset_day: number
   expire_at: number
   since: number
-  connected: { sid: string; name: string; at: number }[]
+  connected: { sid: string; name: string; at: number; rate: TrafficStat | null; client_ips: string[] }[]
   nodes: (TrafficStat & { sid: string; name: string; billed: TrafficStat | null; billing_partial: boolean })[]
   unattributed_billing: TrafficStat
 }

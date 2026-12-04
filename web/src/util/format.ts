@@ -22,6 +22,10 @@ export function fmtBytesParts(n?: number): { value: string; unit: string } {
   return { value, unit: unit.join(' ') }
 }
 
+export function fmtRate(n?: number): string {
+  return n === undefined ? '—' : `${fmtBytes(n)}/s`
+}
+
 export function fmtAgo(ts?: number): string {
   if (!ts) return '从未'
   const diff = Math.floor(Date.now() / 1000 - ts)

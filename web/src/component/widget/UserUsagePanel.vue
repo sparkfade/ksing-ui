@@ -9,6 +9,27 @@
       <Button small :loading="busy" @click="refresh">刷新</Button>
     </div>
 
+    <section v-if="!error" aria-label="当前连接">
+      <h4>当前连接 <Badge color="dim">{{ data.connected.length }} 个节点</Badge></h4>
+      <p v-if="data.connected.length" class="muted">速率为采样间隔内的实际平均速度；客户端 IP 为节点看到的连接来源。</p>
+      <article v-for="n in data.connected" :key="n.sid" class="connected">
+        <div class="row wrap">
+          <strong>{{ n.name }}</strong><code>{{ n.sid }}</code>
+          <small class="muted">上报于 {{ new Date(n.at * 1000).toLocaleTimeString() }}</small>
+        </div>
+        <dl class="connection-rate">
+          <div><dt>当前上行</dt><dd>{{ fmtRate(n.rate?.up) }}</dd></div>
+          <div><dt>当前下行</dt><dd>{{ fmtRate(n.rate?.down) }}</dd></div>
+        </dl>
+        <div class="client-sources">
+          <span class="muted">客户端 IP</span>
+          <code v-for="ip in n.client_ips" :key="ip" class="client-ip">{{ ip }}</code>
+          <span v-if="!n.client_ips?.length" class="muted">暂无可用 IP</span>
+        </div>
+      </article>
+      <p v-if="!data.connected.length" class="muted">暂无节点上报该用户的活动连接。</p>
+    </section>
+
     <section class="usage-overview">
       <h4>本周期计费用量</h4>
       <div class="amount"><strong>{{ fmtBytes(used) }}</strong> / {{ data.traffic_limit ? fmtBytes(data.traffic_limit) : '不限量' }}</div>
@@ -37,15 +58,6 @@
       <p v-if="scope === 'period' && data.actual === null" class="muted">上次重置未记录实际流量的起始值，下次重置后可查看完整周期数据。</p>
     </section>
 
-    <section>
-      <h4>当前连接 <Badge color="dim">{{ data.connected.length }} 个节点</Badge></h4>
-      <div v-for="n in data.connected" :key="n.sid" class="connected">
-        <strong>{{ n.name }}</strong><code>{{ n.sid }}</code>
-        <small class="muted">上报于 {{ fmtTime(n.at) }}</small>
-      </div>
-      <p v-if="!data.connected.length" class="muted">暂无节点上报该用户的活动连接。</p>
-    </section>
-
     <section aria-label="各节点累计流量">
       <h4>各节点累计流量</h4>
       <p class="muted">按实际消耗排序。每个节点分别显示实际与计费累计，不随额度重置。</p>
@@ -71,7 +83,7 @@ import Badge from '@/component/ui/Badge.vue'
 import Button from '@/component/ui/Button.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import TrafficBreakdown from '@/component/widget/TrafficBreakdown.vue'
-import { fmtBytes, fmtTime } from '@/util/format'
+import { fmtBytes, fmtRate, fmtTime } from '@/util/format'
 import { ApiError, get } from '@/util/request'
 import { statusLabels } from '@/util/userStatus'
 import type { UserUsage } from '@/types'
@@ -100,7 +112,7 @@ async function refresh() {
 }
 onMounted(() => {
   void refresh()
-  timer = setInterval(refresh, 10_000)
+  timer = setInterval(refresh, 5_000)
   document.addEventListener('visibilitychange', refresh)
 })
 onUnmounted(() => {
@@ -119,9 +131,14 @@ p { margin: 8px 0; font-size: 13px; }
 .detail-heading { margin: 0; }
 .node-usage { margin: 12px 0; padding: 12px; border-radius: var(--r-md); background: var(--c-card); border: 1px solid var(--c-border); }
 .node-usage h5 { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
-.connected { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
-.connected { border-bottom: 1px dashed var(--c-border); }
+.connected { padding: 10px 0; border-bottom: 1px dashed var(--c-border); }
 .connected code, .node-id { color: var(--c-text-dim); }
+.connection-rate { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 8px 0; font-size: 13px; }
+.connection-rate div { display: flex; gap: 8px; }
+.connection-rate dt { color: var(--c-text-dim); }
+.connection-rate dd { margin: 0; font-variant-numeric: tabular-nums; }
+.client-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.connected .client-ip { padding: 2px 6px; border: 1px solid var(--c-border); border-radius: 5px; overflow-wrap: anywhere; }
 .node-id { font-size: 12px; }
 .error { color: var(--c-red); }
 </style>

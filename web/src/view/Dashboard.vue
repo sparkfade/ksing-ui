@@ -240,7 +240,7 @@ import Spinner from '@/component/ui/Spinner.vue'
 import ThroughputChart from '@/component/widget/ThroughputChart.vue'
 import { get } from '@/util/request'
 import { toast } from '@/util/toast'
-import { fmtBytes, fmtBytesParts } from '@/util/format'
+import { fmtBytes, fmtBytesParts, fmtRate } from '@/util/format'
 import type { RateStat, ServerItem, StatusData, SystemInfo, ThroughputSnapshot, TrafficData } from '@/types'
 
 const router = useRouter()
@@ -281,10 +281,6 @@ const userRank = computed(() => {
   const max = arr[0]?.total || 1
   return arr.map((x) => ({ ...x, pct: Math.max(3, Math.round((x.total / max) * 100)) }))
 })
-
-function fmtRate(n?: number): string {
-  return n === undefined ? '—' : `${fmtBytes(n)}/s`
-}
 
 function rateOf(sid: string): RateStat | undefined {
   const rate = liveRates.value?.servers[sid]

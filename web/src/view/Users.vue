@@ -5,7 +5,7 @@
       <div class="spacer"></div>
       <Button variant="primary" @click="openAdd">添加用户</Button>
     </div>
-    <p class="page-sub">点击用户查看流量和当前连接。状态每 10 秒刷新。<span v-if="statusStale">刷新失败，当前显示上一次的状态。</span></p>
+    <p class="page-sub">点击用户查看各节点实时速率和客户端 IP。速率按实际流量统计，页面每 5 秒刷新。<span v-if="statusStale">刷新失败，暂不显示速率。</span></p>
 
     <div class="card">
       <div class="toolbar user-filters">
@@ -24,6 +24,7 @@
             <tr>
               <th>用户</th>
               <th>状态</th>
+              <th>实时总速率</th>
               <th style="min-width: 170px">计费用量 / 额度</th>
               <th>到期时间</th>
               <th>重置日</th>
@@ -41,6 +42,11 @@
                 <div v-if="u.note" class="faint meta-line note-clip" :title="u.note">{{ u.note }}</div>
               </td>
               <td><Badge :color="statusLabels[u.status].color">{{ statusLabels[u.status].text }}</Badge></td>
+              <td class="user-rate mono">
+                <div><span class="muted">总上行</span> {{ fmtRate(statusStale ? undefined : u.rate?.up) }}</div>
+                <div><span class="muted">总下行</span> {{ fmtRate(statusStale ? undefined : u.rate?.down) }}</div>
+                <small v-if="!statusStale && u.rate_partial" class="muted">仅含已采样节点</small>
+              </td>
               <td>
                 <div class="use">
                   <div class="meter"><i :class="useCls(u)" :style="{ width: usePct(u) + '%' }"></i></div>
@@ -64,7 +70,7 @@
               </td>
             </tr>
             <tr v-if="detailName === u.name" class="usage-row">
-              <td colspan="7">
+              <td colspan="8">
                 <section :id="`usage-${u.name}`" class="inline-usage" :aria-label="`用量与连接 · ${u.name}`">
                   <h3>用量与连接 · {{ u.name }}</h3>
                   <UserUsagePanel :name="u.name" />
@@ -249,11 +255,11 @@ import RuleScopePanel from '@/component/widget/RuleScopePanel.vue'
 import UserUsagePanel from '@/component/widget/UserUsagePanel.vue'
 import { del as httpDel, get, post, put } from '@/util/request'
 import { confirmDialog } from '@/util/confirm'
-import { fmtBytes, fmtTime } from '@/util/format'
+import { fmtBytes, fmtRate, fmtTime } from '@/util/format'
 import { toast } from '@/util/toast'
 import { subscriptionEntries } from '@/util/subscriptions'
 import { statusLabels } from '@/util/userStatus'
-import type { ListedUser, NodeInfo, RoutesData, ServerItem, TrafficStat, UserInfo, UserStatus } from '@/types'
+import type { ListedUser, NodeInfo, RoutesData, ServerItem, UserInfo, UserLiveStatus } from '@/types'
 
 const users = ref<ListedUser[]>([])
 const query = ref('')
@@ -668,7 +674,7 @@ async function refreshStatus() {
   checking = true
   const rows = users.value
   try {
-    const states = await get<Record<string, { status: UserStatus; traffic: TrafficStat }>>('/api/users/status')
+    const states = await get<Record<string, UserLiveStatus>>('/api/users/status')
     if (rows !== users.value) return  // 完整列表已经刷新，丢弃更早的快照
     for (const u of rows) {
       if (Object.hasOwn(states, u.name)) Object.assign(u, states[u.name])
@@ -682,7 +688,7 @@ async function refreshStatus() {
 }
 onMounted(() => {
   void load()
-  statusTimer = setInterval(refreshStatus, 10_000)
+  statusTimer = setInterval(refreshStatus, 5_000)
   document.addEventListener('visibilitychange', refreshStatus)
 })
 onUnmounted(() => {
@@ -695,6 +701,8 @@ onUnmounted(() => {
 .user-filters { align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
 .user-filters > span { padding-bottom: 8px; font-size: 12px; }
 .user-row { cursor: pointer; }
+.user-rate { font-size: 12px; line-height: 1.55; white-space: nowrap; }
+.user-rate span { margin-right: 4px; }
 .user-table { container-type: inline-size; }
 .user-table > table > tbody + tbody { border-top: 1px solid var(--c-border); }
 .usage-row > td { white-space: normal; background: var(--c-inset); }

@@ -6,7 +6,7 @@ ksing-ui 节点 agent (纯 Python 标准库, 无需第三方依赖)
 职责:
   1. 周期性从面板拉取本节点的 sing-box 配置 (hash 增量), sing-box check 校验后切换
   2. 同步规则集 .srs 文件 (sha256 校验)
-  3. 通过本机 v2ray api (gRPC StatsService) 查询用户流量 (reset 模式取增量) 并上报面板
+  3. 读取本机用户流量计数器和当前连接，向面板上报记账增量及实时数据
 
 配置: agent.json (install.sh 生成)
   {"panel": "https://1.2.3.4:9443", "sid": "...", "token": "...",
@@ -39,8 +39,10 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 MAX_AGENT_BYTES = 1024 * 1024
+MAX_CLIENT_IPS = 16  # 每用户最多保留的不同来源
+MAX_REPORT_CLIENT_IPS = 16000
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
 if not os.path.exists(CFG_PATH):
@@ -68,6 +70,7 @@ RULESET_DIR = os.path.join(DIR, "rulesets")
 HEALTH = {"ok_at": time.time()}  # 看门狗: 面板通信连续失败则退出让 systemd 重启
 LAST_ERROR = [""]  # 最近一次错误, 随上报带给面板 (列表包一层便于跨线程改写)
 REPORT_LOCK = threading.RLock()  # report 与重启前结算串行化, 防 pending 文件竞态
+_LIVE_TRAFFIC_SAMPLE = None  # 实时速率基线独立于可能重试的账本批次，只保留在内存
 
 
 def log(msg):
@@ -943,24 +946,70 @@ def _build_traffic_snapshot(current, epoch):
     return None
 
 
-def query_online_users():
+def _source_ip(source):
+    host, _, port = source.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or int(port) > 65535:
+        return None
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].split("%", 1)[0]
+    elif ":" in host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def query_user_connections():
     """官方 CLI 在管道模式输出无表头的 TSV，只列出未关闭的连接。"""
     with open(os.path.join(DIR, "config.json"), encoding="utf-8") as f:
         services = json.load(f).get("services", [])
     svc = next((s for s in services if s.get("tag") == "ksing-presence"), None)
     if not svc or svc.get("listen") != "127.0.0.1" or not svc.get("secret"):
         return None  # 旧配置还未切换，没有快照
+    columns = "inbound,user,source" if IS_HTTPS else "inbound,user"
     result = subprocess.run(
-        [BIN, "api", "connection", "list", "--columns", "inbound,user",
+        [BIN, "api", "connection", "list", "--columns", columns,
          "--url", "http://127.0.0.1:%d" % svc["listen_port"]],
         env={**os.environ, "BOX_API_SECRET": svc["secret"], "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"},
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3, check=True)
-    users = set()
+    users = {}
+    ip_count = 0
     for line in result.stdout.splitlines():
-        inbound, _, user = line.partition("\t")
-        if inbound == "anytls/anytls-in" and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
-            users.add(user)
-    return sorted(users)
+        fields = line.split("\t", 2)
+        if len(fields) < 2 or fields[0] != "anytls/anytls-in" or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", fields[1]):
+            continue
+        name = fields[1]
+        if name not in users and len(users) >= 10000:
+            continue
+        ips = users.setdefault(name, set())
+        if IS_HTTPS and len(fields) == 3 and len(ips) < MAX_CLIENT_IPS and ip_count < MAX_REPORT_CLIENT_IPS:
+            ip = _source_ip(fields[2])
+            if ip and ip not in ips:
+                ips.add(ip)
+                ip_count += 1
+    return {name: sorted(ips) for name, ips in users.items()}
+
+
+def _sample_user_rates(sample, users):
+    """用两次实时查询之间的单调时间算 B/s，不以补报字节或到达间隔推算。"""
+    global _LIVE_TRAFFIC_SAMPLE
+    previous, _LIVE_TRAFFIC_SAMPLE = _LIVE_TRAFFIC_SAMPLE, sample
+    if previous is None or sample is None:
+        return {}
+    now, epoch, current = sample
+    then, old_epoch, old = previous
+    dt = now - then
+    if not epoch or epoch != old_epoch or not 1 <= dt <= max(30, 2 * _report_interval + 10):
+        return {}
+    rates = {}
+    for name in users:
+        up, down = current.get(name, (0, 0))
+        prev_up, prev_down = old.get(name, (0, 0))
+        if up >= prev_up and down >= prev_down:
+            rates[name] = [round((up - prev_up) / dt, 1), round((down - prev_down) / dt, 1)]
+    return rates
 
 
 def _report(state, require_snapshot=False):
@@ -978,6 +1027,7 @@ def _report(state, require_snapshot=False):
     traffic_epoch = pending.get("traffic_epoch", "") if pending else generation
     stats = {}
     sampled = bool(pending)
+    live_sample = None
     if pending:
         # 上轮未获确认: 重试同一 ID/增量; core 新流量仍累计, 不会丢失。
         stats = pending["stats"]
@@ -985,6 +1035,7 @@ def _report(state, require_snapshot=False):
         current, epoch = _sample_traffic(required=require_snapshot)
         if current is not None:
             sampled = True
+            live_sample = (time.monotonic(), epoch, current)
             snapshot = _build_traffic_snapshot(current, epoch)
             if snapshot:
                 report_id = snapshot["id"]
@@ -1014,14 +1065,24 @@ def _report(state, require_snapshot=False):
     ci = cert_info()
     if ci:
         body["cert"] = ci
-    if body["sb_running"]:
+    connections = None
+    if running:
         try:
-            online = query_online_users()
-            if online is not None:
-                body["online_users"] = online
+            connections = query_user_connections()
+            if connections is not None:
+                body["online_users"] = sorted(connections)
+                if IS_HTTPS:
+                    body["client_ips"] = {name: ips for name, ips in connections.items() if ips}
         except (OSError, ValueError, subprocess.SubprocessError):
             # 采样失败不是“零连接”；继续发送心跳与流量，旧快照由面板限时淘汰。
             body["last_error"] = body["last_error"] or "无法读取节点用户连接状态"
+    rates = {}
+    if live_sample is not None and running:
+        rates = _sample_user_rates(live_sample, connections or {})
+    elif not running:
+        _sample_user_rates(None, ())
+    if rates:
+        body["user_rates"] = rates
     resp = api_json("POST", "/agent/report", body)
     new_epoch = resp.get("traffic_epoch")
     if resp.get("accounted") is False and isinstance(new_epoch, str) and re.fullmatch(r"[0-9a-f]{32}", new_epoch) \
@@ -1034,6 +1095,7 @@ def _report(state, require_snapshot=False):
         else:
             current, epoch = {}, ""
         save_baseline(current, epoch, new_epoch)
+        _sample_user_rates((time.monotonic(), epoch, current) if epoch else None, ())
         if not clear_pending():
             raise RuntimeError("无法清理旧账期的待上报流量")
         LAST_ERROR[0] = ""

@@ -31,6 +31,7 @@ class SettingsHTTPTests(unittest.TestCase):
         patch.object(server, "_BUNDLE_CACHE", {}).start()
         patch.object(server, "_KEY_CACHE", {"at": 0.0, "key": None}).start()
         patch.object(server, "LOGIN_FAILS", {}).start()
+        patch.object(server, "_LIVE_USERS", {}).start()
         paths = sbtool.paths(self.base)
         sbtool.save_json(paths["settings"], {
             "admin_pass_hash": sbtool.hash_password("a-strong-test-password"),
@@ -137,6 +138,76 @@ class SettingsHTTPTests(unittest.TestCase):
         self.presence_report(self.NODE_TOKEN, online_users=[])
         check("offline")
 
+    def test_admin_user_rates_sum_connected_nodes_without_billing_and_ips_stay_in_detail(self):
+        tok, sid = "b" * 64, "abcd5678"
+        nodes = sbtool.load_servers(self.base)
+        nodes[self.SID]["traffic_multiplier_pct"] = 200
+        nodes[sid] = {**nodes[self.SID], "name": "second", "token_hash": sbtool.hash_server_token(tok),
+                      "traffic_multiplier_pct": 100}
+        sbtool.save_servers(self.base, nodes)
+        path = "/api/users/alice/usage"
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [70, 120]}, online_users=["alice"],
+                             user_rates={"alice": [7.5, 12], "notAssigned": [100, 100]},
+                             agent_update_https=True, client_ips={"alice": [
+                                 "192.0.2.3", "::ffff:192.0.2.3", "2001:0db8::1", "invalid",
+                             ], "notAssigned": ["192.0.2.99"]})
+        self.presence_report(tok, online_users=["alice"])  # 老 Agent 只上报存在连接
+        def read(url):
+            code, headers, data = self.request("GET", url, token=self.admin)
+            self.assertEqual(code, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            return json.loads(data)
+        out = read("/api/users/status")["alice"]
+        self.assertEqual(out["rate"], {"up": 7.5, "down": 12})
+        self.assertTrue(out["rate_partial"])
+        self.assertEqual(out["traffic"], {"up": 140, "down": 240})
+        self.presence_report(tok, online_users=["alice"], user_rates={"alice": [2.5, 18]},
+                             agent_update_https=False, client_ips={"alice": ["192.0.2.4"]})
+        for out in (read("/api/users/status")["alice"], read("/api/users")[0]):
+            self.assertEqual(out["rate"], {"up": 10, "down": 30})
+            self.assertFalse(out["rate_partial"])
+            self.assertNotIn("client_ips", out)
+            self.assertNotIn("192.0.2.3", str(out))
+        for token, expected in ((None, 401), (self.user, 403), (tok, 401)):
+            self.assertEqual(self.request("GET", path, token=token)[0], expected)
+        detail = {n["sid"]: n for n in read(path)["connected"]}
+        self.assertEqual(detail[self.SID]["client_ips"], ["192.0.2.3", "2001:db8::1"])
+        self.assertEqual(detail[self.SID]["rate"], {"up": 7.5, "down": 12})
+        self.assertEqual(detail[sid]["client_ips"], [])
+        self.assertEqual(detail[sid]["rate"], {"up": 2.5, "down": 18})
+        self.assertNotIn("192.0.2.3", self.request("GET", "/api/me", token=self.user)[2])
+        for file in ("servers", "traffic"):
+            self.assertNotRegex(Path(sbtool.paths(self.base)[file]).read_text(), r"192\.0\.2\.3|2001:db8::1|client_ips")
+        self.assertNotIn("notAssigned", server._LIVE_USERS[self.SID][1])
+
+        self.presence_report(self.NODE_TOKEN, online_users=[], user_rates={"alice": [100, 100]},
+                             agent_update_https=True, client_ips={"alice": ["192.0.2.3"]})
+        self.assertEqual([n["sid"] for n in read(path)["connected"]], [sid])
+        self.assertEqual(read("/api/users/status")["alice"]["rate"], {"up": 2.5, "down": 18})
+        with patch.object(server.time, "time", return_value=server.time.time() + 45):
+            self.assertEqual(read(path)["connected"], [])
+            self.assertIsNone(read("/api/users/status")["alice"]["rate"])
+
+    def test_live_ip_does_not_reappear_after_unassigning_or_recreating_an_account(self):
+        path = "/api/users/alice/usage"
+        def connections():
+            return json.loads(self.request("GET", path, token=self.admin)[2])["connected"]
+        def sample():
+            self.presence_report(self.NODE_TOKEN, online_users=["alice"], agent_update_https=True,
+                                 user_rates={"alice": [True, -1]}, client_ips={"alice": ["192.0.2.3"]})
+        sample()
+        self.assertEqual(connections()[0]["client_ips"], ["192.0.2.3"])
+        self.assertIsNone(connections()[0]["rate"])
+        for choice in ([], [self.SID]):
+            self.assertEqual(self.request("PUT", "/api/users/alice/servers", token=self.admin,
+                                          body={"servers": choice})[0], 200)
+            self.assertEqual(connections(), [])
+        sample()
+        self.assertEqual(self.request("DELETE", "/api/users/alice", token=self.admin)[0], 200)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin,
+                                      body={"name": "alice"})[0], 200)
+        self.assertEqual(connections(), [])
+
     def test_throughput_endpoint_is_admin_only_and_skips_ledger(self):
         url = "/api/traffic/rates"
         with patch.object(sbtool, "load_traffic", side_effect=AssertionError("实时查询不应读取账本")):
@@ -182,7 +253,9 @@ class SettingsHTTPTests(unittest.TestCase):
                                       body={"traffic_limit": 30})[0], 200)
         self.assertEqual(self.request("POST", "/api/users/alice/reset_usage", token=self.admin)[0], 200)
         old_report = {"stats": {"alice": [20, 10]}, "report_id": "f" * 32}
-        self.presence_report(self.NODE_TOKEN, **old_report)
+        self.presence_report(self.NODE_TOKEN, **old_report, online_users=["alice"],
+                             user_rates={"alice": [2, 1]}, agent_update_https=True,
+                             client_ips={"alice": ["192.0.2.3"]})
         self.assertEqual(self.status_of_alice(), "exhausted")
         fp = Path(sbtool.paths(self.base)["traffic"])
         original = fp.read_bytes()
@@ -198,6 +271,9 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(sbtool.load_users(self.base)["alice"], prior_user)
         self.assertEqual(sbtool.load_servers(self.base)[self.SID], prior_sid)
         self.assertTrue(sbtool.user_active(self.base, "alice", prior_user))
+        detail = json.loads(self.request("GET", "/api/users/alice/usage", token=self.admin)[2])
+        self.assertIsNone(detail["connected"][0]["rate"])
+        self.assertEqual(detail["connected"][0]["client_ips"], ["192.0.2.3"])
         cleared = sbtool.load_traffic(self.base)
         self.assertTrue(all(not cleared[k] for k in ("users", "servers", "offsets")))
         epoch = cleared["traffic_epoch"]

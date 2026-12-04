@@ -282,6 +282,7 @@ def touch_server(sid, **fields):
             fields["online_users"] = sorted(allowed.intersection(fields["online_users"]))
         srv.update(fields)
         sbtool.save_servers(BASE, servers)
+        return srv
 
 
 def note_config_users(sid, cfg):
@@ -1043,21 +1044,94 @@ def checked_proxy_password(users, name, value):
         raise ApiError(str(e)) from e
 
 
-def connected_nodes(servers, settings, now):
+_LIVE_USERS = {}  # {sid: (presence_at, {name: {rate, client_ips}})}，由 PROC_LOCK 保护，仅存内存
+MAX_CLIENT_IPS = 16
+MAX_REPORT_CLIENT_IPS = 16000
+
+
+def presence_ttl(settings):
+    return max(30, 2 * settings["node_heartbeat_interval"] + 10)
+
+
+def record_user_live(sid, at, names, rates, ips):
+    """只保留本次已获授权的连接快照。无测速样本不是 0 B/s。"""
+    rates = rates if isinstance(rates, dict) and len(rates) <= 10000 else {}
+    ips = ips if isinstance(ips, dict) and len(ips) <= 10000 else {}
+    rows = {}
+    ip_count = 0
+    for name in names:
+        row = {}
+        p = rates.get(name)
+        if isinstance(p, list) and len(p) == 2 and all(
+                type(v) in (int, float) and 0 <= v <= MAX_TRAFFIC_BYTES for v in p):
+            row["rate"] = {"up": p[0], "down": p[1]}
+        addresses = ips.get(name)
+        if isinstance(addresses, list):
+            valid = set()
+            for address in addresses[:MAX_CLIENT_IPS]:
+                if ip_count >= MAX_REPORT_CLIENT_IPS:
+                    break
+                if not isinstance(address, str) or len(address) > 45 or "%" in address:
+                    continue
+                try:
+                    ip = ipaddress.ip_address(address)
+                except ValueError:
+                    continue
+                ip = str(getattr(ip, "ipv4_mapped", None) or ip)
+                if ip not in valid:
+                    valid.add(ip)
+                    ip_count += 1
+            if valid:
+                row["client_ips"] = sorted(valid)
+        if row:
+            rows[name] = row
+    if rows:
+        _LIVE_USERS[sid] = (at, rows)
+    else:
+        _LIVE_USERS.pop(sid, None)
+
+
+def clear_user_presence(sid, srv, name=None):
+    if name is None:
+        srv.pop("online_users", None)
+        srv.pop("presence_at", None)
+        _LIVE_USERS.pop(sid, None)
+        return
+    if sid in _LIVE_USERS:
+        _LIVE_USERS[sid][1].pop(name, None)
+    if name in srv.get("online_users", ()):
+        srv["online_users"] = [n for n in srv["online_users"] if n != name]
+
+
+def connected_nodes(servers, settings, now, only_user=None):
     online = {}
-    ttl = max(30, 2 * settings["node_heartbeat_interval"] + 10)
-    for sid, srv in servers.items():
-        if not srv["enabled"] or not srv["token_hash"] or srv.get("sb_running") is False:
-            continue
-        if not 0 <= now - srv.get("presence_at", 0) < ttl:
-            continue
-        snapshot = srv.get("online_users", [])
-        if srv["users_mode"] == "selected":
-            snapshot = set(srv["users"]).intersection(snapshot)
-        if srv["users_mode"] != "none":
+    ttl = presence_ttl(settings)
+    with PROC_LOCK:
+        for sid, srv in servers.items():
+            if not srv["enabled"] or not srv["token_hash"] or srv.get("sb_running") is False or srv["users_mode"] == "none":
+                continue
+            at = srv.get("presence_at", 0)
+            if not 0 <= now - at < ttl:
+                continue
+            snapshot = srv.get("online_users", [])
+            if srv["users_mode"] == "selected":
+                snapshot = set(srv["users"]).intersection(snapshot)
+            if only_user is not None:
+                snapshot = (only_user,) if only_user in snapshot else ()
+            live_at, live = _LIVE_USERS.get(sid, (0, {}))
             for name in snapshot:
-                online.setdefault(name, []).append(sid)
+                row = live.get(name, {}) if live_at == at else {}
+                online.setdefault(name, []).append({
+                    "sid": sid, "name": srv["name"], "at": at, "rate": row.get("rate"),
+                    "client_ips": row.get("client_ips", []),
+                })
     return online
+
+
+def user_live_rate(nodes):
+    rates = [node["rate"] for node in nodes if node["rate"] is not None]
+    return {"rate": {k: round(sum(r[k] for r in rates), 1) for k in ("up", "down")} if rates else None,
+            "rate_partial": bool(rates and len(rates) < len(nodes))}
 
 
 def user_list_status(name, u, usage, online, now):
@@ -1071,14 +1145,15 @@ def user_list_status(name, u, usage, online, now):
 
 
 def h_users_status(ctx):
-    """列表轮询只取状态及本周期用量，不重复生成链接或传输凭据。"""
+    """列表轮询只取状态、速率及本周期用量，不返回 IP 或凭据。"""
     now = time.time()
     online = connected_nodes(sbtool.load_servers(BASE), sbtool.get_settings(BASE), now)
     traffic = sbtool.load_traffic(BASE)
     result = {}
     for name, u in sbtool.load_users(BASE).items():
         usage = sbtool.effective_usage(BASE, name, traffic)
-        result[name] = {"status": user_list_status(name, u, usage, online, now), "traffic": usage}
+        result[name] = {"status": user_list_status(name, u, usage, online, now), "traffic": usage,
+                        **user_live_rate(online.get(name, []))}
     return 200, result
 
 
@@ -1093,6 +1168,7 @@ def h_users_list(ctx):
     for n, u in users.items():
         row = user_view(n, u, s, host, scheme)
         row["status"] = user_list_status(n, u, row["traffic"], online, now)
+        row.update(user_live_rate(online.get(n, [])))
         rows.append(row)
     return 200, rows
 
@@ -1104,7 +1180,7 @@ def h_user_usage(ctx):
         raise ApiError("用户不存在", 404)
     now = time.time()
     servers = sbtool.load_servers(BASE)
-    online = connected_nodes(servers, sbtool.get_settings(BASE), now)
+    online = connected_nodes(servers, sbtool.get_settings(BASE), now, only_user=name)
     t = sbtool.load_traffic(BASE)
     usage = sbtool.effective_usage(BASE, name, t)
     lifetime = t["users"].get(name, {"up": 0, "down": 0})
@@ -1138,8 +1214,7 @@ def h_user_usage(ctx):
         "actual": actual, "actual_lifetime": actual_total,
         "traffic_limit": u["traffic_limit"], "reset_day": u["reset_day"], "expire_at": u["expire_at"],
         "since": t["offsets"].get(name, {}).get("since", 0),
-        "connected": [{"sid": sid, "name": servers[sid]["name"], "at": servers[sid]["presence_at"]}
-                      for sid in online.get(name, [])],
+        "connected": online.get(name, []),
         "nodes": rows,
     }
 
@@ -1254,6 +1329,8 @@ def h_users_servers(ctx):
                 remaining = sorted(allnames - {name}) if mode == "all" else [u for u in cur if u != name]
                 srv["users"] = remaining
                 srv["users_mode"] = "selected" if remaining else "none"
+            if has_user != (sid in want):
+                clear_user_presence(sid, srv, name)
         sbtool.save_servers(BASE, servers)
     return 200, {"ok": True}
 
@@ -1289,7 +1366,10 @@ def _users_del_locked(name):
     # 从所有节点的指定分配中移除; 移除后为空必须变成 none, 不能回到 all
     servers = sbtool.load_servers(BASE)
     changed = False
-    for srv in servers.values():
+    for sid, srv in servers.items():
+        if name in srv.get("online_users", ()):
+            changed = True
+        clear_user_presence(sid, srv, name)
         if srv.get("users_mode") == "selected" and name in (srv.get("users") or []):
             remaining = [u for u in srv["users"] if u != name]
             srv["users"] = remaining
@@ -1925,9 +2005,8 @@ def h_servers_update(ctx):
         dns_changed = any(servers[sid].get(k) != merged.get(k) for k in dns_keys)
         # 注意不能清空 dns_sync: off 族残留记录的清道夫需要其中的旧 name/ip
         servers[sid].update(merged)
-        if not merged.get("enabled", True):
-            servers[sid].pop("online_users", None)
-            servers[sid].pop("presence_at", None)
+        if not merged.get("enabled", True) or any(old_srv.get(k) != merged.get(k) for k in ("users_mode", "users")):
+            clear_user_presence(sid, servers[sid])
         sbtool.save_servers(BASE, servers)
         if not merged.get("enabled", True):
             with _RATES_LOCK:
@@ -1998,6 +2077,7 @@ def h_servers_del(ctx):
         if sid not in servers:
             raise ApiError("节点不存在", 404)
         srv = dict(servers[sid])
+        clear_user_presence(sid, servers[sid])
         del servers[sid]
         sbtool.save_servers(BASE, servers)
         # 清理分流规则中对该节点的引用
@@ -2031,8 +2111,7 @@ def h_servers_token(ctx):
             raise ApiError("节点不存在", 404)
         servers[sid]["install_hash"] = sbtool.hash_server_token(token)
         servers[sid].pop("token_hash", None)  # 旧节点令牌立即失效, 重装激活时轮换新令牌
-        servers[sid].pop("online_users", None)
-        servers[sid].pop("presence_at", None)
+        clear_user_presence(sid, servers[sid])
         sbtool.save_servers(BASE, servers)
         with _RATES_LOCK:
             _RATES["servers"].pop(sid, None)
@@ -2072,6 +2151,9 @@ def h_traffic_reset(ctx):
         with _RATES_LOCK:
             _RATES["servers"].clear()
             _RATES.pop("history", None)
+        for _, rows in _LIVE_USERS.values():
+            for row in rows.values():
+                row.pop("rate", None)  # 清零流量不清除仍存在的连接
         _BUNDLE_CACHE.clear()
         _KEY_CACHE.update(at=0, key=None)
     return 200, {"ok": True, **result}
@@ -2523,7 +2605,7 @@ def h_agent_report(ctx):
         sid, srv, _ = auth_agent(ctx.headers)
         if sid != ctx.sid:
             raise ApiError("令牌无效", 401)
-        touch_server(sid, **fields)
+        snapshot_srv = touch_server(sid, **fields)
         try:
             # 近 90 天下发过的用户可补报，但已经删除的用户不再进入账本。
             users = sbtool.load_users(BASE)
@@ -2553,6 +2635,10 @@ def h_agent_report(ctx):
         except Exception:
             import traceback
             traceback.print_exc()  # report 流量记账失败不影响心跳
+        if snapshot_srv is not None and "presence_at" in fields:
+            rates = b.get("user_rates") if "traffic_epoch" not in out and b.get("traffic_sample_ok") is not False else None
+            record_user_live(sid, now, snapshot_srv["online_users"],
+                             rates, b.get("client_ips") if fields["agent_update_https"] else None)
     if srv.get("dns_managed") and srv.get("cert_mode") == "acme":
         try:
             maybe_dns_sync(sid)
@@ -3344,6 +3430,11 @@ def _janitor():
         time.sleep(60)
         try:
             with PROC_LOCK:
+                now = time.time()
+                ttl = presence_ttl(sbtool.get_settings(BASE))
+                for sid, (at, _) in list(_LIVE_USERS.items()):
+                    if not 0 <= now - at < ttl:
+                        del _LIVE_USERS[sid]
                 sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
         except Exception:
             pass
