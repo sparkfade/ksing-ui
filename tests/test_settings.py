@@ -213,18 +213,22 @@ class SettingsHTTPTests(unittest.TestCase):
 
     def test_telegram_settings_and_delivery_test_are_admin_only_and_write_only(self):
         path = "/api/telegram"
-        for method, url, body in (("GET", path, None), ("PUT", path, {}), ("POST", path + "/test", {})):
+        for method, url, body in (("GET", path, None), ("PUT", path, {}), ("POST", path + "/test", {}),
+                                  ("POST", path + "/pair", {})):
             self.assertEqual(self.request(method, url, body=body)[0], 401)
             self.assertEqual(self.request(method, url, body=body, token=self.user)[0], 403)
         token = "987654321:" + "testBotSecret_0123456789"
         chat = "-1001234567890"
-        cfg = {"enabled": True, "bot_token": token, "chat_id": chat, "timezone": "UTC", "send_time": "00:10"}
+        admin_id = "7134567890"
+        cfg = {"enabled": True, "bot_token": token, "admin_id": admin_id, "chat_id": chat,
+               "timezone": "UTC", "send_time": "00:10"}
         initial = json.loads(self.request("GET", path, token=self.admin)[2])
         self.assertFalse(initial["enabled"])
         self.assertFalse(initial["alerts_enabled"])
         self.assertEqual(self.request("PUT", path, body={"alerts_enabled": True}, token=self.admin)[0], 400)
         for change in ({"chat_id": ""}, {"bot_token": "fake"}, {"timezone": "Not_A_Timezone"},
-                       {"send_time": "24:30"}, {"enabled": "false"}, {"alerts_enabled": "false"}):
+                       {"send_time": "24:30"}, {"enabled": "false"}, {"alerts_enabled": "false"},
+                       {"admin_id": chat}, {"admin_id": "@fake_admin"}, {"admin_id": ""}):
             code, _, payload = self.request("PUT", path, body={**cfg, **change}, token=self.admin)
             self.assertEqual(code, 400)
             self.assertNotIn(token, payload)
@@ -241,13 +245,30 @@ class SettingsHTTPTests(unittest.TestCase):
         cfg_path = Path(sbtool.paths(self.base)["settings"])
         original = cfg_path.read_bytes()
         self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
-        with patch.object(telegram_reports, "send_message") as send:
+        with patch.object(telegram_reports, "get_bot_username", return_value="fixture_bot"), \
+                patch.object(telegram_reports, "send_message") as send:
             self.assertEqual(self.request("POST", path + "/test", body={}, token=self.admin)[0], 200)
             send.assert_called_once_with(token, chat, telegram_reports.TEST_MESSAGE)
             send.reset_mock()
             self.assertEqual(self.request("POST", path + "/test", body={"chat_id": "@sample_channel"},
                                           token=self.admin)[0], 200)
             send.assert_called_once_with(token, "@sample_channel", telegram_reports.TEST_MESSAGE)
+            send.reset_mock()
+            status, _, response = self.request("POST", path + "/test", body={"target": "admin"}, token=self.admin)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response), {"ok": True, "bot_username": "fixture_bot", "target": "admin"})
+            send.assert_called_once_with(token, admin_id, telegram_reports.TEST_MESSAGE)
+            send.side_effect = telegram_reports.DeliveryError("找不到聊天", 300, code="chat_not_found")
+            status, _, response = self.request("POST", path + "/test", body={}, token=self.admin)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response), {"ok": False, "error": "找不到聊天",
+                                                    "step": "sendMessage", "code": "chat_not_found"})
+        with patch.object(telegram_reports, "get_bot_username", side_effect=telegram_reports.DeliveryError(
+                "中控无法连接", 300, step="getMe", code="connect")), patch.object(telegram_reports, "send_message") as send:
+            status, _, response = self.request("POST", path + "/test", body={}, token=self.admin)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response)["step"], "getMe")
+            send.assert_not_called()
         self.assertEqual(cfg_path.read_bytes(), original)
         self.assertIsNone(json.loads(self.request("GET", path, token=self.admin)[2])["last_attempt"])
 
@@ -259,7 +280,8 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertFalse(json.loads(payload)["bot_token_set"])
 
     def test_alerts_only_use_fresh_bool_core_reports_without_starting_daily_tracking(self):
-        cfg = {"alerts_enabled": True, "bot_token": "123456789:testBotSecret0123456789", "chat_id": "-1001234567890"}
+        cfg = {"alerts_enabled": True, "bot_token": "123456789:testBotSecret0123456789",
+               "admin_id": "123456", "chat_id": "-1001234567890"}
         path = "/api/telegram"
         code, _, payload = self.request("PUT", path, body=cfg, token=self.admin)
         self.assertEqual(code, 200)

@@ -53,6 +53,7 @@ import sbtool  # noqa: E402
 import subscription_templates  # noqa: E402
 import telegram_node_alerts  # noqa: E402
 import telegram_reports  # noqa: E402
+import telegram_setup  # noqa: E402
 
 # sbtool 为 CLI 管道把 SIGPIPE 恢复成了默认处置(终止进程); 面板是服务进程,
 # 必须重新忽略: 客户端提前断开时写 socket 只应抛 BrokenPipeError (已被捕获),
@@ -1857,7 +1858,7 @@ def h_settings_cf_test(ctx):
 
 
 def telegram_view(cfg):
-    out = {key: cfg[key] for key in ("enabled", "alerts_enabled", "chat_id", "timezone", "send_time")}
+    out = {key: cfg[key] for key in ("enabled", "alerts_enabled", "admin_id", "chat_id", "timezone", "send_time")}
     out["bot_token_set"] = bool(cfg["bot_token"])
     try:
         out["last_attempt"] = telegram_reports.read_state(BASE) or None
@@ -1890,12 +1891,21 @@ def h_telegram_put(ctx):
 
 def h_telegram_test(ctx):
     try:
-        telegram_reports.send_test(telegram_reports.config(sbtool.get_settings(BASE)), ctx.body)
+        return 200, telegram_reports.send_test(telegram_reports.config(sbtool.get_settings(BASE)), ctx.body)
     except ValueError as e:
         raise ApiError(str(e)) from None
     except telegram_reports.DeliveryError as e:
-        raise ApiError(str(e), 502) from None
-    return 200, {"ok": True}
+        return 200, e.view()  # 保留业务诊断；反代可能会把 HTTP 502 替换为自己的错误页
+
+
+def h_telegram_pair(ctx):
+    action = telegram_setup.check if "ticket" in ctx.body else telegram_setup.issue
+    try:
+        return 200, action(get_secret(), telegram_reports.config(sbtool.get_settings(BASE)), ctx.body)
+    except ValueError as e:
+        raise ApiError(str(e)) from None
+    except telegram_reports.DeliveryError as e:
+        return 200, e.view()
 
 
 def h_settings_admin(ctx):
@@ -3131,6 +3141,7 @@ ROUTES = [
     ("GET", r"/api/telegram", h_telegram_get, "admin"),
     ("PUT", r"/api/telegram", h_telegram_put, "admin"),
     ("POST", r"/api/telegram/test", h_telegram_test, "admin"),
+    ("POST", r"/api/telegram/pair", h_telegram_pair, "admin"),
     ("GET", r"/api/content/announcement", h_announcement_get, "admin"),
     ("PUT", r"/api/content/announcement", h_announcement_put, "admin"),
     ("GET", r"/api/content/docs", h_docs_list, "admin"),
@@ -3671,6 +3682,7 @@ def main():
         srv = V6Server((listen, port), Handler)
     else:
         srv = LimitedHTTPServer((listen, port), Handler)
+    telegram_reports.prepare_window_tracking(BASE)
     threading.Thread(target=_janitor, daemon=True).start()
     threading.Thread(target=telegram_reports.run, args=(BASE,), name="telegram-reports", daemon=True).start()
     threading.Thread(target=telegram_node_alerts.run, args=(BASE,), name="telegram-node-alerts", daemon=True).start()

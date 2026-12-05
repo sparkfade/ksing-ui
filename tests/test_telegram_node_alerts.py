@@ -32,7 +32,7 @@ class TelegramNodeAlertTests(unittest.TestCase):
         return cfg
 
     def enable(self):
-        return self.configure(alerts_enabled=True, bot_token=TOKEN, chat_id=CHAT, timezone="UTC")
+        return self.configure(alerts_enabled=True, bot_token=TOKEN, admin_id="123456", chat_id=CHAT, timezone="UTC")
 
     def poll(self, now, **servers):
         sbtool.save_servers(self.base, servers)

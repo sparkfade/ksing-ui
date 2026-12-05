@@ -25,7 +25,7 @@ sbtool - sing-box AnyTLS 入站 + Shadowsocks 出站分流 配置生成与规则
 import argparse
 import base64
 import concurrent.futures as cf
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as wall_time, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -52,8 +52,9 @@ except ImportError:  # Python 3.8: 日报仍可用 UTC，其他时区需 Python 
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 NODE_HEARTBEAT_TTL = 120
+REPORT_WINDOW_SECONDS = 24 * 60 * 60
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1952,32 +1953,46 @@ def report_timezone(name):
     raise ValueError("时区不可用，请填写 IANA 时区（如 Asia/Shanghai 或 UTC）并检查系统 tzdata")
 
 
-def _telegram_day(base, t, now):
-    """日报与本笔计费同一次落盘，不扫描旧总账，不影响未启用日报的账本。"""
+def report_cutoff(day, tz, send_time):
+    # DST 重复时取第一次，缺失时按时差向后顺延。
+    return datetime.combine(day, wall_time.fromisoformat(send_time), tz).timestamp()
+
+
+def _telegram_windows(base, t, now):
+    """将计费字节原子累加到包含本次入账时间的 24 小时窗口。"""
     try:
         cfg = get_settings(base).get("telegram_report")
-        if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
-            return None
+        if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("window_tracking") is not True:
+            return []
         since = cfg.get("tracking_since")
         if type(since) not in (int, float) or not 0 < since <= now:
-            return None
-        tz = cfg.get("timezone")
-        day = datetime.fromtimestamp(now, report_timezone(tz)).date()
+            return []
+        zone = cfg.get("timezone")
+        tz = report_timezone(zone)
+        send_time = cfg.get("send_time")
+        today = datetime.fromtimestamp(now, tz).date()
+        # 正常情况下只有一个窗口；夏令时切换时，24 小时窗口可能重叠或留空。
+        candidates = []
+        for offset in range(3):
+            day = today + timedelta(days=offset)
+            end = report_cutoff(day, tz, send_time)
+            if end - REPORT_WINDOW_SECONDS <= now < end:
+                candidates.append(day.isoformat())
     except (OSError, RuntimeError, TypeError, ValueError):
-        return None  # 日报配置不会阻断正常入账
+        return []  # 日报配置不会阻断正常入账
     daily = t.get("telegram_daily")
-    if (not isinstance(daily, dict) or not isinstance(daily.get("days"), dict)
-            or (daily.get("since"), daily.get("timezone")) != (since, tz)):
-        daily = t["telegram_daily"] = {"since": since, "timezone": tz, "days": {}}
-    days = daily["days"]
-    today = day.isoformat()
-    earliest = (day - timedelta(days=1)).isoformat()
-    for old in list(days):
-        if not earliest <= old <= today:
-            del days[old]
-    if not isinstance(days.get(today), dict):
-        days[today] = {}
-    return days[today]
+    if (not isinstance(daily, dict) or not isinstance(daily.get("windows"), dict)
+            or (daily.get("since"), daily.get("timezone"), daily.get("send_time")) != (since, zone, send_time)):
+        daily = t["telegram_daily"] = {"since": since, "timezone": zone, "send_time": send_time, "windows": {}}
+    windows = daily["windows"]
+    earliest, latest = (today - timedelta(days=1)).isoformat(), (today + timedelta(days=2)).isoformat()
+    for old in list(windows):
+        if not earliest <= old <= latest:
+            del windows[old]
+    for date in candidates:
+        if not isinstance(windows.get(date), dict):
+            windows[date] = {}
+    return [windows[date] for date in candidates]
 
 
 def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
@@ -2001,7 +2016,7 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
             now = time.time() if now is None else now
             users = load_users(base)
             changed = _roll_traffic_periods(t, users, now)
-            daily = _telegram_day(base, t, now) if stats else None
+            daily_windows = _telegram_windows(base, t, now) if stats else []
             for name, pair in stats.items():
                 try:
                     up, down = int(pair[0]), int(pair[1])
@@ -2031,15 +2046,16 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
                 billed["down"] += billed_down
                 billed["tracked_up"] += up
                 billed["tracked_down"] += down
-                if daily is not None and (billed_up or billed_down):
+                if daily_windows and (billed_up or billed_down):
                     user = users.get(name, {})
                     key = user.get("access_log_id") or "legacy:%s:%s" % (name, user.get("created_at") or 0)
-                    row = daily.get(key)
-                    if not isinstance(row, dict) or type(row.get("billed")) is not int:
-                        initial = name[:1]
-                        row = daily[key] = {"initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*",
-                                            "billed": 0}
-                    row["billed"] += billed_up + billed_down
+                    for window in daily_windows:
+                        row = window.get(key)
+                        if not isinstance(row, dict) or type(row.get("billed")) is not int:
+                            initial = name[:1]
+                            row = window[key] = {"initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*",
+                                                 "billed": 0}
+                        row["billed"] += billed_up + billed_down
                 changed = True
             if report_id:
                 sv["last_report_id"] = report_id

@@ -15,20 +15,46 @@
           <div class="toggle-row"><Toggle v-model="form.alerts_enabled" :disabled="busy" label="启用节点告警" /></div>
           <Input v-model="botToken" type="password" label="Bot Token" :disabled="busy"
             :placeholder="settings.bot_token_set ? '已配置 · 留空保留' : '从 @BotFather 获取'" />
-          <Input v-model="form.chat_id" label="Chat ID" :disabled="busy"
-            hint="群组、频道或私聊" placeholder="-1001234567890 或 @channel" />
+          <Input v-model="form.admin_id" label="Telegram 管理员 ID" :disabled="busy"
+            hint="只允许此账号验证私密群" placeholder="正数用户 ID，例如 123456789" />
+          <Input v-model="form.chat_id" label="接收 Chat ID" :disabled="busy"
+            hint="私密群用带负号的数字 ID，不填邀请链接" placeholder="-1001234567890 或 @channel" />
           <Input v-model="form.timezone" label="时区" :disabled="busy"
             hint="用于日报统计、发送时间及告警时间" placeholder="Asia/Shanghai" />
           <Input v-model="form.send_time" label="每日发送时间" type="time" :disabled="busy" />
         </div>
         <p class="muted note">
-          频道需给 Bot 发帖权限；群组需允许 Bot 发言；私聊需先给 Bot 发送 <code>/start</code>。
-          可先发送一条不含用户数据的测试消息，再保存启用。
+          群组需添加 Bot 并允许它发言；频道需给 Bot 发帖权限。Telegram 管理员可验证私密群，不会因此获得面板权限。
         </p>
+        <div class="row setup-actions">
+          <Button small :disabled="busy || !hasToken" @click="startPair('admin')">识别管理员 ID</Button>
+          <Button small :disabled="busy || !hasToken || !form.admin_id.trim()" @click="startPair('group')">识别私密群 ID</Button>
+        </div>
+        <div v-if="pairing" class="pairing">
+          <p class="muted note" v-if="pairing.scope === 'admin'">
+            打开 <a :href="`https://t.me/${pairing.bot_username}`" target="_blank" rel="noopener noreferrer">@{{ pairing.bot_username }}</a>
+            的私聊，先发送 <code>/start</code>，再发送下方指令，然后回面板读取结果。
+          </p>
+          <p class="muted note" v-else>
+            先将 @{{ pairing.bot_username }} 加入私密群，再由上方指定的管理员以本人身份（非匿名管理员）在群中发送下方指令，然后回面板读取结果。
+          </p>
+          <div class="row setup-actions">
+            <code class="pair-command">{{ pairing.command }}</code>
+            <Button small :disabled="busy" @click="copyCommand">复制指令</Button>
+            <Button small :loading="pairingBusy" :disabled="busy" @click="finishPair">读取验证结果</Button>
+          </div>
+          <p class="muted note">指令 10 分钟有效。Bot 不会回复；读取成功后还需保存配置。</p>
+        </div>
+        <div v-if="feedback" class="row setup-actions" role="status">
+          <span>{{ feedback }}</span>
+          <Button v-if="suggestedChat" small :disabled="busy" @click="useSuggestedChat">填入新 Chat ID</Button>
+        </div>
         <div class="row actions">
           <Button v-if="settings.bot_token_set" small variant="danger" :disabled="busy" @click="clearToken">清除 Token</Button>
-          <Button :loading="testing" :disabled="busy || !form.chat_id.trim() || (!settings.bot_token_set && !botToken.trim())"
-            @click="test">发送测试消息</Button>
+          <Button :loading="testing === 'admin'" :disabled="busy || !hasToken || !form.admin_id.trim()"
+            @click="test('admin')">测试管理员私聊</Button>
+          <Button :loading="testing === 'chat'" :disabled="busy || !hasToken || !form.chat_id.trim()"
+            @click="test('chat')">测试接收聊天</Button>
           <Button type="submit" variant="primary" :loading="saving" :disabled="busy">保存配置</Button>
         </div>
       </form>
@@ -64,8 +90,9 @@ import Button from '@/component/ui/Button.vue'
 import Input from '@/component/ui/Input.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import Toggle from '@/component/ui/Toggle.vue'
+import { copyText } from '@/util/clipboard'
 import { confirmDialog } from '@/util/confirm'
-import { get, post, put } from '@/util/request'
+import { ApiError, get, post, put } from '@/util/request'
 import { toast } from '@/util/toast'
 
 const endpoint = '/api/telegram'
@@ -84,6 +111,7 @@ interface Attempt {
 interface Form {
   enabled: boolean
   alerts_enabled: boolean
+  admin_id: string
   chat_id: string
   timezone: string
   send_time: string
@@ -96,20 +124,35 @@ interface Settings extends Form {
   alert_status_unavailable?: boolean
 }
 
-const form = reactive<Form>({ enabled: false, alerts_enabled: false, chat_id: '', timezone: '', send_time: '' })
+type Target = 'admin' | 'chat'
+type PairScope = 'admin' | 'group'
+interface Failure { ok: false; error?: string; step?: string; migrate_to_chat_id?: string }
+interface Pairing {
+  ok: true
+  ticket: string
+  command: string
+  scope: PairScope
+  bot_username: string
+}
+const form = reactive<Form>({ enabled: false, alerts_enabled: false, admin_id: '', chat_id: '', timezone: '', send_time: '' })
 const settings = ref<Settings>()
 const botToken = ref('')
 const loading = ref(true)
 const saving = ref(false)
-const testing = ref(false)
+const testing = ref<Target | null>(null)
+const pairing = ref<Pairing>()
+const pairingBusy = ref(false)
+const feedback = ref('')
+const suggestedChat = ref('')
 const refreshing = ref(false)
-const busy = computed(() => saving.value || testing.value || refreshing.value)
+const busy = computed(() => saving.value || !!testing.value || pairingBusy.value || refreshing.value)
+const hasToken = computed(() => settings.value?.bot_token_set || !!botToken.value.trim())
 const statuses = computed(() => {
   const s = settings.value
   return [
     { title: '流量日报', enabled: s?.enabled, unavailable: s?.status_unavailable, attempt: s?.last_attempt,
       summary: s?.last_attempt ? `${s.last_attempt.date} 日报` : '',
-      hint: '按前一天含节点倍率的计费流量取前 8 名，不显示原始流量。用户名仅显示首字母（非字母开头用 *）。只统计启用后新入账的流量，延迟上报计入到账日。' },
+      hint: '统计设定发送时间之前 24 小时入账的计费流量，取前 8 名。延迟发送不改变截止时间。用户名仅显示首字母（非字母开头用 *），不显示原始流量。' },
     { title: '节点告警', enabled: s?.alerts_enabled, unavailable: s?.alert_status_unavailable, attempt: s?.last_alert_attempt,
       summary: s?.last_alert_attempt ? `${s.last_alert_attempt.count} 条状态变化` : '',
       hint: '节点连续 2 分钟无心跳判定离线，恢复心跳后播报上线。核心状态需持续上报至少 30 秒才确认变化。首次观测及主动停用不播报。' },
@@ -118,9 +161,12 @@ const statuses = computed(() => {
 
 function apply(data: Settings) {
   settings.value = data
-  const { enabled, alerts_enabled, chat_id, timezone, send_time } = data
-  Object.assign(form, { enabled, alerts_enabled, chat_id, timezone, send_time })
+  const { enabled, alerts_enabled, admin_id, chat_id, timezone, send_time } = data
+  Object.assign(form, { enabled, alerts_enabled, admin_id: admin_id || '', chat_id, timezone, send_time })
   botToken.value = ''
+  pairing.value = undefined
+  feedback.value = ''
+  suggestedChat.value = ''
 }
 
 async function load() {
@@ -167,6 +213,9 @@ async function clearToken() {
     form.enabled = false
     form.alerts_enabled = false
     botToken.value = ''
+    pairing.value = undefined
+    feedback.value = ''
+    suggestedChat.value = ''
     toast('已清除 Bot Token 并停用通知', 'success')
   } catch (e) {
     toast((e as Error).message, 'error')
@@ -175,15 +224,93 @@ async function clearToken() {
   }
 }
 
-async function test() {
-  testing.value = true
+function credential() {
+  return { bot_token: botToken.value.trim() || undefined, admin_id: form.admin_id.trim() }
+}
+
+function showFailure(result: Failure) {
+  const step = result.step === 'getMe' ? '验证 Bot' : result.step === 'getUpdates' ? '读取验证消息'
+    : result.step === 'sendMessage' ? '发送消息' : ''
+  feedback.value = `${step ? step + '失败：' : ''}${result.error || '未收到 Telegram 操作结果'}`
+}
+
+function showRequestError(e: unknown) {
+  feedback.value = e instanceof ApiError && [502, 504].includes(e.status)
+    ? `面板网关返回 HTTP ${e.status}，未收到中控的 Telegram 诊断结果。请检查中控服务和反代日志。`
+    : (e as Error).message
+}
+
+async function startPair(scope: PairScope) {
+  pairingBusy.value = true
+  pairing.value = undefined
+  feedback.value = ''
+  suggestedChat.value = ''
   try {
-    await post(`${endpoint}/test`, { bot_token: botToken.value.trim() || undefined, chat_id: form.chat_id.trim() })
-    toast('已发送测试消息', 'success')
+    const result = await post<Pairing | Failure>(`${endpoint}/pair`, { ...credential(), scope })
+    if (result.ok) pairing.value = result
+    else showFailure(result)
   } catch (e) {
-    toast((e as Error).message, 'error')
+    showRequestError(e)
   } finally {
-    testing.value = false
+    pairingBusy.value = false
+  }
+}
+
+async function finishPair() {
+  if (!pairing.value) return
+  pairingBusy.value = true
+  feedback.value = ''
+  try {
+    const result = await post<{ ok: true; admin_id?: string; chat_id?: string } | Failure>(`${endpoint}/pair`,
+      { ...credential(), ticket: pairing.value.ticket })
+    if (!result.ok) {
+      showFailure(result)
+      return
+    }
+    if (result.admin_id) form.admin_id = result.admin_id
+    if (result.chat_id) form.chat_id = result.chat_id
+    feedback.value = result.chat_id ? '已识别私密群。可先测试接收聊天，再保存。' : '已识别管理员。现在可测试私聊或识别私密群。'
+    pairing.value = undefined
+  } catch (e) {
+    showRequestError(e)
+  } finally {
+    pairingBusy.value = false
+  }
+}
+
+async function copyCommand() {
+  if (!pairing.value) return
+  try {
+    await copyText(pairing.value.command)
+    toast('已复制验证指令', 'success')
+  } catch {
+    toast('复制失败，请选中指令手动复制', 'error')
+  }
+}
+
+function useSuggestedChat() {
+  form.chat_id = suggestedChat.value
+  suggestedChat.value = ''
+  feedback.value = '已填入新的 Chat ID，请重新测试后保存。'
+}
+
+async function test(target: Target) {
+  testing.value = target
+  feedback.value = ''
+  suggestedChat.value = ''
+  try {
+    const result = await post<{ ok: true; bot_username: string } | Failure>(`${endpoint}/test`,
+      { ...credential(), target, chat_id: form.chat_id.trim() })
+    if (!result.ok) {
+      showFailure(result)
+      if (target === 'chat') suggestedChat.value = result.migrate_to_chat_id || ''
+      return
+    }
+    feedback.value = `@${result.bot_username} 已向${target === 'admin' ? '管理员私聊' : '接收聊天'}发送测试消息。`
+  } catch (e) {
+    showRequestError(e)
+  } finally {
+    testing.value = null
   }
 }
 
@@ -194,6 +321,9 @@ onMounted(load)
 .toggle-row { align-self: end; padding-bottom: 9px; }
 .note { font-size: 12.5px; margin: 12px 0 0; }
 .actions { justify-content: flex-end; flex-wrap: wrap; margin-top: 16px; }
+.setup-actions { flex-wrap: wrap; margin-top: 12px; font-size: 13px; }
+.pairing { border-left: 2px solid var(--c-border-strong); margin-top: 14px; padding-left: 12px; }
+.pair-command { overflow-wrap: anywhere; }
 .status-head { justify-content: space-between; flex-wrap: wrap; }
 .status-head .card-title { margin: 0; }
 .status-section { margin-top: 16px; }
