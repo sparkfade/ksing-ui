@@ -40,11 +40,17 @@ def _token(value, *, optional=False):
 def _chat(value, *, optional=False):
     if isinstance(value, str):
         value = value.strip()
+        # Telegram 私密帖子链接可直接换算成 Bot API Chat ID，不访问用户提供的地址。
+        private_link = re.fullmatch(r"https://t\.me/c/([1-9][0-9]{0,11})/[1-9][0-9]{0,15}(?:\?single(?:=1)?)?", value)
+        if private_link:
+            channel_id = int(private_link[1])
+            if channel_id <= 997_852_516_352:  # Telegram Bot API 的频道/超级群范围
+                value = str(-1_000_000_000_000 - channel_id)
         if (optional and not value) or re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
             return value
         if re.fullmatch(r"-?[1-9][0-9]{0,15}", value) and abs(int(value)) < (1 << 52):
             return value
-    raise ValueError("Chat ID 需为数字（保留负号）或公开频道的 @用户名")
+    raise ValueError("请填写数字 Chat ID（保留负号）、公开频道 @用户名或 t.me/c/… 帖子链接")
 
 
 def admin_id(value, *, optional=False):
@@ -147,8 +153,10 @@ def _api_rejection(method, status, data):
         key, message = "updates_conflict", "此 Bot 正在使用 Webhook 或由其他程序接收消息，请使用专用 Bot 或手动填写 ID"
     elif code == 429:
         key, message = "rate_limited", "Telegram 限流，请稍后再试"
+    elif method == "getChatMember" and code in (400, 403):
+        key, message = "channel_membership_unavailable", "无法核实频道管理员。请确认 Bot 已是频道管理员，且指定的 Telegram 账号在该频道"
     elif "chat not found" in desc:
-        key, message = "chat_not_found", "找不到聊天。请核对数字 Chat ID（保留负号），并确认 Bot 已加入群；私聊请先发送 /start"
+        key, message = "chat_not_found", "找不到聊天。请核对数字 Chat ID（保留负号），确认 Bot 已加入群或频道；私聊请先发送 /start"
     elif "bot was blocked" in desc or "can't initiate conversation" in desc or "user is deactivated" in desc:
         key, message = "private_chat_unavailable", "Bot 无法发起私聊。请确认账号可用、未屏蔽 Bot，并先发送 /start"
     elif code == 403 or "not enough rights" in desc or "have no rights" in desc or "chat_write_forbidden" in desc:

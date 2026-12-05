@@ -294,6 +294,7 @@ class TelegramTransportTests(unittest.TestCase):
             ("sendMessage", 403, "Forbidden: bot was blocked by the user", "private_chat_unavailable", {}),
             ("sendMessage", 400, "group migrated", "chat_migrated", {"migrate_to_chat_id": int(CHAT)}),
             ("getUpdates", 409, "Conflict: can't use getUpdates method while webhook is active", "updates_conflict", {}),
+            ("getChatMember", 400, "Bad Request: member list is inaccessible", "channel_membership_unavailable", {}),
         ]
         for method, status, message, expected, parameters in cases:
             resp.status = status

@@ -16,27 +16,31 @@
           <Input v-model="botToken" type="password" label="Bot Token" :disabled="busy"
             :placeholder="settings.bot_token_set ? '已配置 · 留空保留' : '从 @BotFather 获取'" />
           <Input v-model="form.admin_id" label="Telegram 管理员 ID" :disabled="busy"
-            hint="只允许此账号验证私密群" placeholder="正数用户 ID，例如 123456789" />
+            hint="用于验证私密群和频道" placeholder="正数用户 ID，例如 123456789" />
           <Input v-model="form.chat_id" label="接收 Chat ID" :disabled="busy"
-            hint="私密群用带负号的数字 ID，不填邀请链接" placeholder="-1001234567890 或 @channel" />
+            hint="支持数字 ID、@用户名或 t.me/c/… 帖子链接，不填邀请链接" placeholder="-1001234567890 或 @channel" />
           <Input v-model="form.timezone" label="时区" :disabled="busy"
             hint="用于日报统计、发送时间及告警时间" placeholder="Asia/Shanghai" />
           <Input v-model="form.send_time" label="每日发送时间" type="time" :disabled="busy" />
         </div>
         <p class="muted note">
-          群组需添加 Bot 并允许它发言；频道需给 Bot 发帖权限。Telegram 管理员可验证私密群，不会因此获得面板权限。
+          群组需添加 Bot 并允许它发言；频道需将 Bot 设为管理员并授予发帖权限。Telegram 管理员不会因此获得面板权限。
         </p>
         <div class="row setup-actions">
           <Button small :disabled="busy || !hasToken" @click="startPair('admin')">识别管理员 ID</Button>
           <Button small :disabled="busy || !hasToken || !form.admin_id.trim()" @click="startPair('group')">识别私密群 ID</Button>
+          <Button small :disabled="busy || !hasToken || !form.admin_id.trim()" @click="startPair('channel')">识别私密频道 ID</Button>
         </div>
         <div v-if="pairing" class="pairing">
           <p class="muted note" v-if="pairing.scope === 'admin'">
             打开 <a :href="`https://t.me/${pairing.bot_username}`" target="_blank" rel="noopener noreferrer">@{{ pairing.bot_username }}</a>
             的私聊，先发送 <code>/start</code>，再发送下方指令，然后回面板读取结果。
           </p>
-          <p class="muted note" v-else>
+          <p class="muted note" v-else-if="pairing.scope === 'group'">
             先将 @{{ pairing.bot_username }} 加入私密群，再由上方指定的管理员以本人身份（非匿名管理员）在群中发送下方指令，然后回面板读取结果。
+          </p>
+          <p class="muted note" v-else>
+            先把 @{{ pairing.bot_username }} 设为频道管理员并授予发帖权限。用上方指定的频道管理员账号，把下方指令作为新帖子发到频道本身（不是讨论群），再回面板读取结果。
           </p>
           <div class="row setup-actions">
             <code class="pair-command">{{ pairing.command }}</code>
@@ -125,7 +129,7 @@ interface Settings extends Form {
 }
 
 type Target = 'admin' | 'chat'
-type PairScope = 'admin' | 'group'
+type PairScope = 'admin' | 'group' | 'channel'
 interface Failure { ok: false; error?: string; step?: string; migrate_to_chat_id?: string }
 interface Pairing {
   ok: true
@@ -230,7 +234,7 @@ function credential() {
 
 function showFailure(result: Failure) {
   const step = result.step === 'getMe' ? '验证 Bot' : result.step === 'getUpdates' ? '读取验证消息'
-    : result.step === 'sendMessage' ? '发送消息' : ''
+    : result.step === 'getChatMember' ? '核验频道管理员' : result.step === 'sendMessage' ? '发送消息' : ''
   feedback.value = `${step ? step + '失败：' : ''}${result.error || '未收到 Telegram 操作结果'}`
 }
 
@@ -269,7 +273,9 @@ async function finishPair() {
     }
     if (result.admin_id) form.admin_id = result.admin_id
     if (result.chat_id) form.chat_id = result.chat_id
-    feedback.value = result.chat_id ? '已识别私密群。可先测试接收聊天，再保存。' : '已识别管理员。现在可测试私聊或识别私密群。'
+    const destination = pairing.value.scope === 'channel' ? '私密频道' : '私密群'
+    feedback.value = result.chat_id ? `已识别${destination}。可先测试接收聊天，再保存。`
+      : '已识别管理员。现在可测试私聊或识别私密群、频道。'
     pairing.value = undefined
   } catch (e) {
     showRequestError(e)

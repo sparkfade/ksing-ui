@@ -52,7 +52,7 @@ except ImportError:  # Python 3.8: 日报仍可用 UTC，其他时区需 Python 
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 NODE_HEARTBEAT_TTL = 120
 REPORT_WINDOW_SECONDS = 24 * 60 * 60
 
