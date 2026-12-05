@@ -126,6 +126,8 @@ export interface ServerItem {
   self_cert_status?: '' | 'ready' | 'failed'
   self_cert_error?: string
   self_cert_dns?: string[]
+  self_cert_fetched_serial?: string
+  self_cert_fetched_sans?: string[]
   self_cert_pin?: string
   self_cert_at?: number
   acme_email: string
@@ -187,6 +189,8 @@ export interface CertItem {
   self_cert_status?: '' | 'ready' | 'failed'
   self_cert_error?: string
   self_cert_dns?: string[]
+  self_cert_fetched_serial?: string
+  self_cert_fetched_sans?: string[]
   self_cert_pin?: string
   self_cert_at?: number
   issuer: string

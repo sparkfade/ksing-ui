@@ -42,7 +42,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 MAX_AGENT_BYTES = 1024 * 1024
 MAX_CLIENT_IPS = 16  # 每用户最多保留的不同来源
 MAX_REPORT_CLIENT_IPS = 16000
@@ -916,9 +916,14 @@ def cert_info():
         if isinstance(info, dict) and info.get("status") == "failed" and info.get("error"):
             self_cert = {"status": "failed", "error": str(info["error"])[:500]}
         elif isinstance(info, dict) and re.fullmatch(r"[A-Za-z0-9+/]{43}=", info.get("spki_pin") or ""):
+            fetched_serial = info.get("fetched_serial") or ""
+            fetched_sans = info.get("fetched_sans") if isinstance(info.get("fetched_sans"), list) else []
             self_cert = {"status": "ready", "domain": info.get("domain") or "",
                          "dns": info.get("dns") if isinstance(info.get("dns"), list) else [],
-                         "spki_pin": info["spki_pin"]}
+                         "spki_pin": info["spki_pin"],
+                         "fetched_serial": fetched_serial if re.fullmatch(r"[0-9A-Fa-f]{1,128}", fetched_serial) else "",
+                         "fetched_sans": [s for s in fetched_sans[:128] if isinstance(s, str)
+                                         and re.fullmatch(r"[A-Za-z0-9.*_-]{1,253}", s)]}
     except FileNotFoundError:
         pass
     except (OSError, ValueError):

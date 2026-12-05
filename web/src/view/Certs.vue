@@ -49,7 +49,9 @@
               <td><Badge :color="modeColor(c.cert_mode)">{{ modeLabel(c.cert_mode) }}</Badge>
                 <div v-if="c.cert_mode === 'selfip'" class="faint meta-line">
                   <template v-if="c.self_cert_status === 'ready'">
-                    DNS: {{ c.self_cert_dns?.join(', ') || '未记录' }}<br />
+                    <div>Fetched Serial: <code>{{ c.self_cert_fetched_serial || '未获取（已回退）' }}</code></div>
+                    <div class="fetched-sans">Fetched SANs: <code :title="(c.self_cert_fetched_sans || []).join(', ')">{{ (c.self_cert_fetched_sans || []).join(', ') || '未获取（已回退）' }}</code></div>
+                    <div>DNS: {{ c.self_cert_dns?.join(', ') || '未记录' }}</div>
                     <code class="pin-value" :title="c.self_cert_pin">{{ c.self_cert_pin || 'SPKI pin 未记录' }}</code>
                   </template>
                   <template v-else-if="c.self_cert_status === 'failed'">生成失败：{{ c.self_cert_error || '未知原因' }}</template>
@@ -83,7 +85,7 @@ const loading = ref(true)
 let timer: ReturnType<typeof setInterval> | undefined
 
 function modeLabel(m: CertItem['cert_mode']): string {
-  return { acme: '域名证书', selfip: 'IP 自签', unsafe: '不安全' }[m || 'selfip']
+  return { acme: '域名证书', selfip: '目标域名自签', unsafe: '不安全' }[m || 'selfip']
 }
 
 function modeColor(m: CertItem['cert_mode']): 'green' | 'yellow' | 'red' {
@@ -127,6 +129,7 @@ onUnmounted(() => clearInterval(timer))
 
 <style scoped>
 .pin-value { display: inline-block; max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.fetched-sans code { display: inline-block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .cert-fam {
   display: flex;
   align-items: center;

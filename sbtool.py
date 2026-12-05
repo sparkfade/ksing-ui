@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1089,6 +1089,8 @@ def load_servers(base):
         srv.setdefault("self_cert_status", "")
         srv.setdefault("self_cert_error", "")
         srv.setdefault("self_cert_dns", [])
+        srv.setdefault("self_cert_fetched_serial", "")
+        srv.setdefault("self_cert_fetched_sans", [])
         srv.setdefault("self_cert_pin", "")
         srv.setdefault("self_cert_at", 0)
         srv.setdefault("acme_email", "")

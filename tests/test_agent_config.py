@@ -72,10 +72,13 @@ class ConfigApplyTests(unittest.TestCase):
             self.assertEqual((self.dir / "faketls.sh").stat().st_mode & 0o777, 0o700)
             self.assertEqual(run.call_args.args[0][2:], ["Example.COM", str(self.dir)])
         with open(self.dir / "faketls.json", "w") as f:
-            json.dump({"domain": "example.com", "dns": ["192.0.2.1"], "spki_pin": "A" * 43 + "="}, f)
+            json.dump({"domain": "example.com", "dns": ["192.0.2.1"], "spki_pin": "A" * 43 + "=",
+                       "fetched_serial": "01ABCDEF", "fetched_sans": ["example.com", "*.example.com"]}, f)
         info = self.agent.cert_info()
         self.assertEqual(info["self_cert"]["status"], "ready")
         self.assertEqual(info["self_cert"]["dns"], ["192.0.2.1"])
+        self.assertEqual(info["self_cert"]["fetched_serial"], "01ABCDEF")
+        self.assertEqual(info["self_cert"]["fetched_sans"], ["example.com", "*.example.com"])
         self.assertIsNone(info["cert"])
         with open(self.dir / "faketls.json", "w") as f:
             f.write("{")

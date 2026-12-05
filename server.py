@@ -389,6 +389,8 @@ def server_view(sid, srv, traffic=None):
         "self_cert_status": srv.get("self_cert_status", ""),
         "self_cert_error": srv.get("self_cert_error", ""),
         "self_cert_dns": srv.get("self_cert_dns", []),
+        "self_cert_fetched_serial": srv.get("self_cert_fetched_serial", ""),
+        "self_cert_fetched_sans": srv.get("self_cert_fetched_sans", []),
         "self_cert_pin": srv.get("self_cert_pin", ""),
         "self_cert_at": srv.get("self_cert_at", 0),
         "acme_email": srv.get("acme_email", ""),
@@ -2002,7 +2004,8 @@ def _validate_server_domain_plan(fields):
     if fields.get("dns_managed") and fields.get("cert_mode") != "acme":
         raise ApiError("Cloudflare DNS 自动管理仅适用于域名证书 (acme) 模式")
     if fields.get("cert_mode") != "selfip":
-        for key in ("self_cert_domain", "self_cert_status", "self_cert_error", "self_cert_dns", "self_cert_pin", "self_cert_at"):
+        for key in ("self_cert_domain", "self_cert_status", "self_cert_error", "self_cert_dns",
+                    "self_cert_fetched_serial", "self_cert_fetched_sans", "self_cert_pin", "self_cert_at"):
             fields.pop(key, None)
 
 
@@ -2052,7 +2055,8 @@ def h_servers_update(ctx):
             raise ApiError("自签证书需要填写目标域名")
         if cert_changed and merged.get("cert_mode") == "selfip" and (
                 old_srv.get("cert_mode") != "selfip" or old_srv.get("self_cert_domain") != merged.get("self_cert_domain")):
-            merged.update(self_cert_status="pending", self_cert_error="", self_cert_dns=[], self_cert_pin="", self_cert_at=0)
+            merged.update(self_cert_status="pending", self_cert_error="", self_cert_dns=[], self_cert_pin="", self_cert_at=0,
+                          self_cert_fetched_serial="", self_cert_fetched_sans=[])
         _apply_domain_plan(merged)  # domain6 显式清空 = 跟随 domain 重新派生
         _validate_server_domain_plan(merged)
         _check_domain_unique(servers, sid, merged)
@@ -2416,6 +2420,8 @@ def h_certs(ctx):
             "self_cert_status": srv.get("self_cert_status", ""),
             "self_cert_error": srv.get("self_cert_error", ""),
             "self_cert_dns": srv.get("self_cert_dns", []),
+            "self_cert_fetched_serial": srv.get("self_cert_fetched_serial", ""),
+            "self_cert_fetched_sans": srv.get("self_cert_fetched_sans", []),
             "self_cert_pin": srv.get("self_cert_pin", ""),
             "self_cert_at": srv.get("self_cert_at", 0),
             "issuer": srv.get("cert_issuer", ""),
@@ -2685,13 +2691,21 @@ def h_agent_report(ctx):
                 except ValueError:
                     pass
             fields["self_cert_dns"] = sorted(valid)
+        fetched_serial = self_cert.get("fetched_serial")
+        fields["self_cert_fetched_serial"] = (fetched_serial if isinstance(fetched_serial, str)
+                                              and re.fullmatch(r"[0-9A-Fa-f]{1,128}", fetched_serial) else "")
+        fetched_sans = self_cert.get("fetched_sans")
+        fields["self_cert_fetched_sans"] = list(dict.fromkeys(
+            s for s in fetched_sans[:128] if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9.*_-]{1,253}", s)
+        )) if isinstance(fetched_sans, list) else []
         pin = self_cert.get("spki_pin")
         fields["self_cert_pin"] = ("sha256//" + pin if isinstance(pin, str)
                                    and re.fullmatch(r"[A-Za-z0-9+/]{43}=", pin) else "")
         fields["self_cert_at"] = now
         if status == "ready" and fields["self_cert_domain"] != ctx.srv.get("self_cert_domain"):
             fields.update(self_cert_status="pending", self_cert_error="目标域名已变更，等待节点重新生成证书",
-                          self_cert_dns=[], self_cert_pin="", self_cert_at=0)
+                          self_cert_dns=[], self_cert_pin="", self_cert_at=0,
+                          self_cert_fetched_serial="", self_cert_fetched_sans=[])
     out = {"ok": True, "accounted": False}
     ignored = []
     with PROC_LOCK:

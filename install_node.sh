@@ -204,12 +204,15 @@ systemctl stop ksing-agent k-sing 2>/dev/null || true
 # 首次拉取配置 (生成 $DIR/config.json) 后启动
 if $PYBIN "$DIR/agent.py" --once; then
   if [ "$CERT_MODE" = "selfip" ] && [ -f "$DIR/faketls.json" ]; then
-    echo "  证书目标与 pin 信息:"
+    echo "  证书目标与元数据信息:"
     "$PYBIN" - "$DIR/faketls.json" <<'PYCERT'
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
 print("  域名: " + data["domain"])
+print("  Fetched Serial: " + (data.get("fetched_serial") or "未获取（已使用随机序列号）"))
+sans = data.get("fetched_sans") or []
+print("  Fetched SANs: " + (", ".join(sans) if sans else "未获取（已使用目标域名）"))
 print("  DNS A/AAAA: " + ", ".join(data["dns"]))
 print("  SPKI pin: sha256//" + data["spki_pin"])
 PYCERT

@@ -294,10 +294,13 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(script, Path("tools/faketls.sh").read_text())
         pin = "A" * 43 + "="
         self.presence_report(self.NODE_TOKEN, self_cert={"status": "ready", "domain": "example.com",
-                             "dns": ["192.0.2.1", "::ffff:192.0.2.1", "2001:0db8::1", "bad"], "spki_pin": pin})
+                             "dns": ["192.0.2.1", "::ffff:192.0.2.1", "2001:0db8::1", "bad"], "spki_pin": pin,
+                             "fetched_serial": "01ABCDEF", "fetched_sans": ["example.com", "*.example.com", "example.com", "bad/san"]})
         node = detail()
         self.assertEqual(node["self_cert_status"], "ready")
         self.assertEqual(node["self_cert_dns"], ["192.0.2.1", "2001:db8::1"])
+        self.assertEqual(node["self_cert_fetched_serial"], "01ABCDEF")
+        self.assertEqual(node["self_cert_fetched_sans"], ["example.com", "*.example.com"])
         self.assertEqual(node["self_cert_pin"], "sha256//" + pin)
         self.assertGreater(node["self_cert_at"], 0)
         self.presence_report(self.NODE_TOKEN, self_cert={"status": "failed", "domain": "example.com", "error": "DNS 解析失败"})
@@ -308,6 +311,8 @@ class SettingsHTTPTests(unittest.TestCase):
         })[0], 200)
         self.assertEqual(detail()["self_cert_status"], "pending")
         self.assertEqual(detail()["self_cert_pin"], "")
+        self.assertEqual(detail()["self_cert_fetched_serial"], "")
+        self.assertEqual(detail()["self_cert_fetched_sans"], [])
 
     def test_outbound_probe_has_no_tcp_only_success_path(self):
         sbtool.save_json(sbtool.paths(self.base)["nodes"], {"sample": {

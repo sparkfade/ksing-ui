@@ -37,19 +37,31 @@ fetch_leaf() {
     | awk '/-----BEGIN CERTIFICATE-----/{n++} n==1{print} /-----END CERTIFICATE-----/{if(n==1) exit}'
 }
 LEAF="$(fetch_leaf || true)"
+FETCHED_SERIAL=""
+FETCHED_SANS=()
 if [[ -n "$LEAF" ]]; then
   printf '%s\n' "$LEAF" > "$WORK/upstream.pem"
-  SERIAL="$(openssl x509 -in "$WORK/upstream.pem" -noout -serial | cut -d= -f2)"
+  FETCHED_SERIAL="$(openssl x509 -in "$WORK/upstream.pem" -noout -serial | cut -d= -f2)"
   RAW_SANS="$(openssl x509 -in "$WORK/upstream.pem" -noout -ext subjectAltName 2>/dev/null \
     | grep -v 'Subject Alternative Name' | tr -d ' ' | tr ',' '\n' | sed -n 's/^DNS://p' | sed '/^$/d' || true)"
+  mapfile -t FETCHED_SANS < <(printf '%s\n' "$RAW_SANS" | awk 'NF && $0 !~ /[\n\r]/ {if (!seen[$0]++) print}')
 else
   echo "无法读取目标域名证书，将使用随机序列号和目标域名 SAN" >&2
-  SERIAL=""
-  RAW_SANS=""
 fi
-[[ "$SERIAL" =~ ^[0-9A-Fa-f]+$ ]] || SERIAL="$(openssl rand -hex 16)"
-mapfile -t SANS < <(printf '%s\n' "$RAW_SANS" | awk -v d="$DOMAIN" 'NF && $0 !~ /[\n\r]/ {if (!seen[$0]++) print}')
+[[ "$FETCHED_SERIAL" =~ ^[0-9A-Fa-f]+$ ]] || FETCHED_SERIAL=""
+GENERATED_SERIAL="${FETCHED_SERIAL:-$(openssl rand -hex 16)}"
+SANS=("${FETCHED_SANS[@]}")
 [[ ${#SANS[@]} -gt 0 ]] || SANS=("$DOMAIN")
+
+echo "Fetched Serial: ${FETCHED_SERIAL:-未获取（将使用随机序列号）}"
+echo "Fetched SANs:"
+if [[ ${#FETCHED_SANS[@]} -gt 0 ]]; then
+  for i in "${!FETCHED_SANS[@]}"; do
+    printf '  DNS.%d = %s\n' "$((i+1))" "${FETCHED_SANS[$i]}"
+  done
+else
+  echo "  未获取（将使用目标域名 ${DOMAIN}）"
+fi
 
 cat > "$WORK/cert.cnf" <<EOF
 [req]
@@ -70,7 +82,7 @@ for i in "${!SANS[@]}"; do
   printf 'DNS.%d = %s\n' "$((i+1))" "$value" >> "$WORK/cert.cnf"
 done
 openssl req -x509 -nodes -newkey rsa:2048 -keyout "$WORK/cert.key" -out "$WORK/cert.pem" \
-  -days 3650 -set_serial "0x$SERIAL" -config "$WORK/cert.cnf"
+  -days 3650 -set_serial "0x$GENERATED_SERIAL" -config "$WORK/cert.cnf"
 chmod 600 "$WORK/cert.key"
 openssl x509 -in "$WORK/cert.pem" -noout -checkhost "$DOMAIN" >/dev/null
 
@@ -84,12 +96,14 @@ mv -f "$WORK/cert.key" "$CERT_DIR/key.pem"
 chmod 644 "$CERT_DIR/cert.pem"
 chmod 600 "$CERT_DIR/key.pem"
 
-python3 - "$DOMAIN" "$DNS_JSON" "$PIN" "$CERT_DIR" <<'PY'
+python3 - "$DOMAIN" "$DNS_JSON" "$PIN" "$CERT_DIR" "$FETCHED_SERIAL" "${FETCHED_SANS[@]}" <<'PY'
 import json, os, sys, tempfile
-domain, dns, pin, directory = sys.argv[1:]
+domain, dns, pin, directory, fetched_serial = sys.argv[1:6]
+fetched_sans = sys.argv[6:]
 fd, tmp = tempfile.mkstemp(prefix='.faketls-', dir=directory)
 with os.fdopen(fd, 'w') as f:
-    json.dump({'domain': domain, 'dns': json.loads(dns), 'spki_pin': pin}, f)
+    json.dump({'domain': domain, 'dns': json.loads(dns), 'spki_pin': pin,
+               'fetched_serial': fetched_serial, 'fetched_sans': fetched_sans}, f)
     f.write('\n')
 os.replace(tmp, os.path.join(directory, 'faketls.json'))
 print('SPKI pin: sha256//' + pin)

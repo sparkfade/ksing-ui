@@ -61,7 +61,9 @@
                 <div v-if="s.cert_mode === 'selfip' && s.self_cert_domain" class="faint meta-line" :title="s.self_cert_domain">目标 {{ s.self_cert_domain }}</div>
                 <div v-if="s.cert_mode === 'selfip'" class="meta-line" :class="s.self_cert_status === 'failed' ? 'over-red' : 'faint'">
                   <template v-if="s.self_cert_status === 'ready'">
-                    DNS: {{ s.self_cert_dns?.join(', ') || '未记录' }}<br />
+                    <div>Fetched Serial: <code>{{ s.self_cert_fetched_serial || '未获取（已回退）' }}</code></div>
+                    <div class="fetched-sans">Fetched SANs: <code :title="(s.self_cert_fetched_sans || []).join(', ')">{{ (s.self_cert_fetched_sans || []).join(', ') || '未获取（已回退）' }}</code></div>
+                    <div>DNS: {{ s.self_cert_dns?.join(', ') || '未记录' }}</div>
                     <code class="pin-value" :title="s.self_cert_pin">{{ s.self_cert_pin || 'SPKI pin 未记录' }}</code>
                   </template>
                   <template v-else-if="s.self_cert_status === 'failed'">生成失败：{{ s.self_cert_error || '未知原因' }}</template>
@@ -332,7 +334,7 @@ const cfg = ref<ServerConfigPreview>()
 const cfgText = computed(() => (cfg.value ? JSON.stringify(cfg.value.config, null, 2) : ''))
 
 function certModeLabel(m: ServerItem['cert_mode']): string {
-  return { acme: '域名证书', selfip: 'IP 自签', unsafe: '不安全' }[m || 'selfip']
+  return { acme: '域名证书', selfip: '目标域名自签', unsafe: '不安全' }[m || 'selfip']
 }
 
 function certModeColor(m: ServerItem['cert_mode']): 'green' | 'yellow' | 'red' {
@@ -733,6 +735,7 @@ onUnmounted(() => clearInterval(timer))
 }
 
 .pin-value { display: inline-block; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.fetched-sans code { display: inline-block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .last-err {
   color: var(--c-red);
   font-size: 11.5px;
