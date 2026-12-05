@@ -98,6 +98,7 @@ SNI="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("sni",""))' <<
 DOMAIN="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("domain",""))' <<<"$META")"
 DOMAIN6="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("domain6",""))' <<<"$META")"
 IP_MODE="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("ip_mode","dual"))' <<<"$META")"
+SELF_DOMAIN="$($PYBIN -c 'import json,sys; print(json.load(sys.stdin).get("self_cert_domain",""))' <<<"$META")"
 SNI="${SNI:-anytls.example.com}"
 
 echo "[2/5] 证书处理 (模式: ${CERT_MODE:-未知}, 网络: ${IP_MODE:-dual}) ..."
@@ -119,26 +120,21 @@ case "$CERT_MODE" in
     rm -f "$DIR/cert.pem" "$DIR/key.pem" 2>/dev/null || true
     ;;
   selfip)
-    # IP 自签证书 (SAN 含节点公网 IPv4/IPv6); 客户端需允许不安全连接
-    IP4=""; IP6=""
-    if [ "$IP_MODE" != "ipv6" ]; then
-      IP4="$(curl -4fsSL --max-time 10 https://ifconfig.me 2>/dev/null || curl -4fsSL --max-time 10 https://api.ipify.org 2>/dev/null || true)"
-      [[ "$IP4" =~ ^[0-9.]{7,45}$ ]] || IP4=""
+    [[ "$SELF_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || {
+      echo "自签证书缺少有效的目标域名，请先在面板编辑节点并填写" >&2
+      exit 1
+    }
+    echo "  目标域名: $SELF_DOMAIN"
+    echo "  下载并校验证书生成脚本..."
+    SCRIPT_SHA="$("${CURL[@]}" -fsSL "$PANEL_URL/agent/faketls.sh" | sha256sum | cut -d' ' -f1)"
+    "${CURL[@]}" -fsSL "$PANEL_URL/agent/faketls.sh" -o "$DIR/faketls.sh"
+    test "$(sha256sum "$DIR/faketls.sh" | cut -d' ' -f1)" = "$SCRIPT_SHA"
+    chmod 700 "$DIR/faketls.sh"
+    # 同一份脚本负责目标域名 DNS 查询、证书生成与 pin 计算。
+    if ! bash "$DIR/faketls.sh" "$SELF_DOMAIN" "$DIR"; then
+      echo "证书生成失败，节点未启动。请修正目标域名或网络后重试。" >&2
+      exit 1
     fi
-    if [ "$IP_MODE" != "ipv4" ]; then
-      IP6="$(curl -6fsSL --max-time 10 https://ipv6.icanhazip.com 2>/dev/null || curl -6fsSL --max-time 10 https://api6.ipify.org 2>/dev/null || true)"
-      "$PYBIN" -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); sys.exit(a.version != 6)' "$IP6" 2>/dev/null || IP6=""
-    fi
-    [ -n "$IP4$IP6" ] || { echo "无法确定节点公网 IP"; exit 1; }
-    CN="${IP4:-$IP6}"
-    SAN=""
-    [ -n "$IP4" ] && SAN="IP:$IP4"
-    [ -n "$IP6" ] && SAN="${SAN:+$SAN,}IP:$IP6"
-    echo "  生成 IP 自签证书 (SAN: $SAN); 客户端需开启 allowInsecure"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-      -subj "/CN=$CN" -addext "subjectAltName=$SAN" \
-      -keyout "$DIR/key.pem" -out "$DIR/cert.pem" 2>/dev/null
-    chmod 600 "$DIR/key.pem"
     ;;
   unsafe)
     echo "  !! unsafe 模式: 使用无域名自签证书, 流量特征明显, 客户端必须跳过证书校验 !!"
@@ -207,6 +203,17 @@ systemctl stop ksing-agent k-sing 2>/dev/null || true
 
 # 首次拉取配置 (生成 $DIR/config.json) 后启动
 if $PYBIN "$DIR/agent.py" --once; then
+  if [ "$CERT_MODE" = "selfip" ] && [ -f "$DIR/faketls.json" ]; then
+    echo "  证书目标与 pin 信息:"
+    "$PYBIN" - "$DIR/faketls.json" <<'PYCERT'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+print("  域名: " + data["domain"])
+print("  DNS A/AAAA: " + ", ".join(data["dns"]))
+print("  SPKI pin: sha256//" + data["spki_pin"])
+PYCERT
+  fi
   systemctl enable --now k-sing ksing-agent
   sleep 3
   BAD=0

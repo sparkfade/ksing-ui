@@ -58,6 +58,15 @@
               <td>
                 <Badge :color="certModeColor(s.cert_mode)">{{ certModeLabel(s.cert_mode) }}</Badge>
                 <div class="cert-exp" :class="certExpCls(s)" :title="s.cert_issuer ? `签发者: ${s.cert_issuer}` : ''">{{ certExpText(s) }}</div>
+                <div v-if="s.cert_mode === 'selfip' && s.self_cert_domain" class="faint meta-line" :title="s.self_cert_domain">目标 {{ s.self_cert_domain }}</div>
+                <div v-if="s.cert_mode === 'selfip'" class="meta-line" :class="s.self_cert_status === 'failed' ? 'over-red' : 'faint'">
+                  <template v-if="s.self_cert_status === 'ready'">
+                    DNS: {{ s.self_cert_dns?.join(', ') || '未记录' }}<br />
+                    <code class="pin-value" :title="s.self_cert_pin">{{ s.self_cert_pin || 'SPKI pin 未记录' }}</code>
+                  </template>
+                  <template v-else-if="s.self_cert_status === 'failed'">生成失败：{{ s.self_cert_error || '未知原因' }}</template>
+                  <template v-else>等待节点生成并上报</template>
+                </div>
               </td>
               <td class="status-cell">
                 <div class="row tight">
@@ -144,9 +153,11 @@
             </p>
           </div>
         </template>
-        <p v-else-if="form.cert_mode === 'selfip'" class="muted cert-tip">
-          按节点 IP 签发自签证书，客户端需允许不安全连接（allowInsecure）。
-        </p>
+        <div v-else-if="form.cert_mode === 'selfip'" class="muted cert-tip">
+          <Input v-model="form.self_cert_domain" label="自签目标域名" placeholder="如 openreview.net"
+            hint="脚本读取此域名的证书元数据并生成自签证书；该域名也作为客户端 SNI，需指向本节点" />
+          <span>客户端需允许不安全连接（allowInsecure）。生成后可在节点列表查看 DNS 解析与 SPKI pin。</span>
+        </div>
         <div v-else class="cert-tip">
           <Toggle v-model="form.unsafe_ok" label="我了解不安全模式的风险" />
           <p class="muted" style="margin: 6px 0 0; font-size: 12.5px">不申请可信证书，仅建议临时调试使用。</p>
@@ -238,7 +249,7 @@ import type { ServerConfigPreview, ServerCreated, ServerItem, UserInfo } from '@
 
 const CERT_MODES = [
   { label: '域名证书（自动申请续签）', value: 'acme' },
-  { label: 'IP 自签证书', value: 'selfip' },
+  { label: '目标域名自签证书', value: 'selfip' },
   { label: '不安全模式（自签）', value: 'unsafe' },
 ]
 
@@ -269,6 +280,7 @@ const form = reactive({
   ip_mode: 'dual' as 'dual' | 'ipv4' | 'ipv6',
   cert_mode: 'acme' as 'acme' | 'selfip' | 'unsafe',
   domain: '',
+  self_cert_domain: '',
   domain6: '',
   acme_email: '',
   dns_managed: true,
@@ -421,6 +433,7 @@ function openAdd() {
     agent_auto_update: true,
     ip_mode: 'dual',
     cert_mode: 'acme',
+    self_cert_domain: '',
     domain: '',
     domain6: '',
     acme_email: '',
@@ -445,6 +458,7 @@ function openEdit(s: ServerItem) {
     agent_auto_update: s.agent_auto_update,
     ip_mode: s.ip_mode || 'dual',
     cert_mode: s.cert_mode || (s.domain || s.domain6 ? 'acme' : 'selfip'),
+    self_cert_domain: s.self_cert_domain || '',
     domain: s.ip_mode === 'ipv6' ? s.domain6 : s.domain,
     domain6: autoDerived ? '' : s.domain6 || '',
     acme_email: s.acme_email,
@@ -485,6 +499,13 @@ async function save() {
       return
     }
   }
+  if (form.cert_mode === 'selfip') {
+    const domain = form.self_cert_domain.trim()
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(domain)) {
+      toast('自签模式需要填写有效的目标域名（不含协议、路径或端口）', 'error')
+      return
+    }
+  }
   if (form.cert_mode === 'unsafe' && !form.unsafe_ok) {
     toast('请先勾选确认了解不安全模式的风险', 'error')
     return
@@ -499,6 +520,7 @@ async function save() {
     ? (form.ip_mode === 'ipv6' ? form.domain.trim() : (editing.value ? form.domain6.trim() : ''))
     : ''
   const acmeEmail = form.cert_mode === 'acme' ? form.acme_email.trim() : ''
+  const selfDomain = form.cert_mode === 'selfip' ? form.self_cert_domain.trim().toLowerCase() : ''
   saving.value = true
   try {
     if (editing.value) {
@@ -512,6 +534,7 @@ async function save() {
         note: form.note,
         enabled: editing.value.enabled,
         cert_mode: form.cert_mode,
+        self_cert_domain: selfDomain,
         domain,
         domain6,
         acme_email: acmeEmail,
@@ -525,6 +548,7 @@ async function save() {
     } else {
       const body: Record<string, unknown> = {
         name: form.name.trim(), port, cert_mode: form.cert_mode, users_mode: form.users_mode,
+        self_cert_domain: selfDomain,
         traffic_multiplier: multiplier,
         agent_auto_update: form.agent_auto_update,
         ip_mode: form.ip_mode,
@@ -708,6 +732,7 @@ onUnmounted(() => clearInterval(timer))
   color: var(--c-yellow);
 }
 
+.pin-value { display: inline-block; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .last-err {
   color: var(--c-red);
   font-size: 11.5px;
@@ -723,11 +748,13 @@ onUnmounted(() => clearInterval(timer))
 }
 
 .cert-tip {
+  grid-column: 1 / -1;
   align-self: end;
   margin: 0;
   font-size: 12.5px;
   padding-bottom: 8px;
 }
+.pin-value { display: inline-block; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 
 .warn-big {
   margin: 0 0 12px;

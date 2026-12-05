@@ -265,6 +265,50 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "alice"})[0], 200)
         self.assertEqual(view()["rows"], [])  # 同名新账号不继承日志
 
+    def test_self_signed_domain_is_required_validated_and_reported_with_dns_pin(self):
+        path = f"/api/servers/{self.SID}"
+        def detail():
+            code, _, data = self.request("GET", "/api/servers", token=self.admin)
+            self.assertEqual(code, 200)
+            return next(node for node in json.loads(data) if node["sid"] == self.SID)
+        # Legacy IP self-signed records stay editable; a new mode must supply a domain.
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={"traffic_multiplier": 2})[0], 200)
+        for bad in ("https://example.com/path", "example.com:443", "-bad.example", "example..com", ""):
+            self.assertEqual(self.request("PUT", path, token=self.admin,
+                                          body={"cert_mode": "selfip", "self_cert_domain": bad})[0], 400)
+        self.assertEqual(detail()["self_cert_status"], "")
+        self.assertEqual(self.request("POST", "/api/servers", token=self.admin, body={
+            "name": "new-selfip", "port": 443, "cert_mode": "selfip", "self_cert_domain": "new.example.com",
+        })[0], 200)
+        self.assertEqual(detail()["self_cert_status"], "")
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={
+            "cert_mode": "selfip", "self_cert_domain": "Example.COM.",
+        })[0], 200)
+        self.assertEqual(detail()["self_cert_domain"], "example.com")
+        self.assertEqual(detail()["self_cert_status"], "pending")
+        meta = json.loads(self.request("GET", "/agent/node-meta", token=self.NODE_TOKEN)[2])
+        self.assertEqual(meta["self_cert_domain"], "example.com")
+        self.assertEqual(sbtool.server_sni(sbtool.get_settings(self.base), sbtool.load_servers(self.base)[self.SID]), "example.com")
+        code, _, script = self.request("GET", "/agent/faketls.sh")
+        self.assertEqual(code, 200)
+        self.assertEqual(script, Path("tools/faketls.sh").read_text())
+        pin = "A" * 43 + "="
+        self.presence_report(self.NODE_TOKEN, self_cert={"status": "ready", "domain": "example.com",
+                             "dns": ["192.0.2.1", "::ffff:192.0.2.1", "2001:0db8::1", "bad"], "spki_pin": pin})
+        node = detail()
+        self.assertEqual(node["self_cert_status"], "ready")
+        self.assertEqual(node["self_cert_dns"], ["192.0.2.1", "2001:db8::1"])
+        self.assertEqual(node["self_cert_pin"], "sha256//" + pin)
+        self.assertGreater(node["self_cert_at"], 0)
+        self.presence_report(self.NODE_TOKEN, self_cert={"status": "failed", "domain": "example.com", "error": "DNS 解析失败"})
+        self.assertEqual(detail()["self_cert_status"], "failed")
+        self.assertIn("DNS", detail()["self_cert_error"])
+        self.assertEqual(self.request("PUT", path, token=self.admin, body={
+            "cert_mode": "selfip", "self_cert_domain": "new.example.com",
+        })[0], 200)
+        self.assertEqual(detail()["self_cert_status"], "pending")
+        self.assertEqual(detail()["self_cert_pin"], "")
+
     def test_outbound_probe_has_no_tcp_only_success_path(self):
         sbtool.save_json(sbtool.paths(self.base)["nodes"], {"sample": {
             "type": "anytls", "server": "192.0.2.10", "server_port": 443,

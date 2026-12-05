@@ -385,6 +385,12 @@ def server_view(sid, srv, traffic=None):
         "dns_sync": srv.get("dns_sync") or {},
         "ip_mode": srv.get("ip_mode") or "dual",
         "cert_mode": srv.get("cert_mode") or "",
+        "self_cert_domain": srv.get("self_cert_domain", ""),
+        "self_cert_status": srv.get("self_cert_status", ""),
+        "self_cert_error": srv.get("self_cert_error", ""),
+        "self_cert_dns": srv.get("self_cert_dns", []),
+        "self_cert_pin": srv.get("self_cert_pin", ""),
+        "self_cert_at": srv.get("self_cert_at", 0),
         "acme_email": srv.get("acme_email", ""),
         "cert_not_after": srv.get("cert_not_after", 0),
         "cert_issuer": srv.get("cert_issuer", ""),
@@ -1900,6 +1906,12 @@ def _validate_server_payload(b, partial=False):
         if domain and not re.fullmatch(r"[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+", domain):
             raise ApiError("域名格式非法")
         out["domain"] = domain
+    if "self_cert_domain" in b:
+        domain = (b.get("self_cert_domain") or "").strip().lower().rstrip(".")
+        if domain and (len(domain) > 253 or not re.fullmatch(
+                r"[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+", domain)):
+            raise ApiError("自签目标域名格式非法")
+        out["self_cert_domain"] = domain
     if "domain6" in b:
         domain6 = (b.get("domain6") or "").strip().lower()[:253]
         if domain6 and not re.fullmatch(r"[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+", domain6):
@@ -1989,6 +2001,9 @@ def _validate_server_domain_plan(fields):
             raise ApiError("纯 IPv6 节点需要配置 IPv6 域名")
     if fields.get("dns_managed") and fields.get("cert_mode") != "acme":
         raise ApiError("Cloudflare DNS 自动管理仅适用于域名证书 (acme) 模式")
+    if fields.get("cert_mode") != "selfip":
+        for key in ("self_cert_domain", "self_cert_status", "self_cert_error", "self_cert_dns", "self_cert_pin", "self_cert_at"):
+            fields.pop(key, None)
 
 
 def h_servers_list(ctx):
@@ -2031,6 +2046,13 @@ def h_servers_update(ctx):
         old_srv = dict(servers[sid])
         merged = dict(servers[sid])
         merged.update(fields)
+        cert_changed = "cert_mode" in fields or "self_cert_domain" in fields
+        if merged.get("cert_mode") == "selfip" and not merged.get("self_cert_domain") \
+                and ("self_cert_domain" in fields or old_srv.get("cert_mode") != "selfip"):
+            raise ApiError("自签证书需要填写目标域名")
+        if cert_changed and merged.get("cert_mode") == "selfip" and (
+                old_srv.get("cert_mode") != "selfip" or old_srv.get("self_cert_domain") != merged.get("self_cert_domain")):
+            merged.update(self_cert_status="pending", self_cert_error="", self_cert_dns=[], self_cert_pin="", self_cert_at=0)
         _apply_domain_plan(merged)  # domain6 显式清空 = 跟随 domain 重新派生
         _validate_server_domain_plan(merged)
         _check_domain_unique(servers, sid, merged)
@@ -2390,6 +2412,12 @@ def h_certs(ctx):
             "domain6": srv.get("domain6", ""),
             "ip_status": sbtool.server_family_status(srv),
             "cert_mode": srv.get("cert_mode") or "",
+            "self_cert_domain": srv.get("self_cert_domain", ""),
+            "self_cert_status": srv.get("self_cert_status", ""),
+            "self_cert_error": srv.get("self_cert_error", ""),
+            "self_cert_dns": srv.get("self_cert_dns", []),
+            "self_cert_pin": srv.get("self_cert_pin", ""),
+            "self_cert_at": srv.get("self_cert_at", 0),
             "issuer": srv.get("cert_issuer", ""),
             "not_after": exp, "days_left": days, "status": status,
             "online": bool(srv.get("last_seen")) and now - srv["last_seen"] < 120,
@@ -2519,6 +2547,12 @@ def h_agent_install(ctx):
         return 200, Raw(f.read(), "text/x-shellscript")
 
 
+def h_agent_faketls(ctx):
+    """静态证书生成脚本；目标域名由节点元信息提供，不在脚本中硬编码。"""
+    with open(os.path.join(ROOT, "tools", "faketls.sh"), "rb") as f:
+        return 200, Raw(f.read(), "text/x-shellscript")
+
+
 def h_agent_activate(ctx):
     """一次性安装令牌兑换永久节点令牌: 原子烧毁安装令牌并轮换永久令牌。
     永久令牌仅此一次以明文返回 (面板只存哈希), 安装命令泄露/重放均无法二次使用。"""
@@ -2627,12 +2661,37 @@ def h_agent_report(ctx):
             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", n) for n in snapshot):
         fields.update(online_users=sorted(set(snapshot)), presence_at=now)
     cert = b.get("cert")
+    self_cert = b.get("self_cert")
     if isinstance(cert, dict):  # agent 上报的证书状态
         try:
             fields["cert_not_after"] = int(cert.get("not_after") or 0)
         except (TypeError, ValueError):
             pass
         fields["cert_issuer"] = str(cert.get("issuer") or "")[:128]
+    if isinstance(self_cert, dict):
+        status = self_cert.get("status")
+        fields["self_cert_status"] = status if status in ("ready", "failed") else "failed"
+        fields["self_cert_error"] = str(self_cert.get("error") or "")[:500]
+        fields["self_cert_domain"] = str(self_cert.get("domain") or ctx.srv.get("self_cert_domain") or "")[:253]
+        dns = self_cert.get("dns")
+        if isinstance(dns, list):
+            valid = set()
+            for value in dns[:16]:
+                if not isinstance(value, str):
+                    continue
+                try:
+                    address = ipaddress.ip_address(value)
+                    valid.add(str(getattr(address, "ipv4_mapped", None) or address))
+                except ValueError:
+                    pass
+            fields["self_cert_dns"] = sorted(valid)
+        pin = self_cert.get("spki_pin")
+        fields["self_cert_pin"] = ("sha256//" + pin if isinstance(pin, str)
+                                   and re.fullmatch(r"[A-Za-z0-9+/]{43}=", pin) else "")
+        fields["self_cert_at"] = now
+        if status == "ready" and fields["self_cert_domain"] != ctx.srv.get("self_cert_domain"):
+            fields.update(self_cert_status="pending", self_cert_error="目标域名已变更，等待节点重新生成证书",
+                          self_cert_dns=[], self_cert_pin="", self_cert_at=0)
     out = {"ok": True, "accounted": False}
     ignored = []
     with PROC_LOCK:
@@ -2731,6 +2790,7 @@ def h_agent_node_meta(ctx):
                  "domain6": ctx.srv.get("domain6", ""),
                  "ip_mode": ctx.srv.get("ip_mode") or "dual",
                  "cert_mode": ctx.srv.get("cert_mode") or "unsafe",
+                 "self_cert_domain": ctx.srv.get("self_cert_domain") or "",
                  "port": ctx.srv.get("port")}
 
 
@@ -3481,6 +3541,7 @@ class V6Server(LimitedHTTPServer):
 
 AGENT_ROUTES_PUBLIC = [  # 无需认证 (内容公开且静态)
     ("GET", r"/agent/install\.sh", h_agent_install),
+    ("GET", r"/agent/faketls\.sh", h_agent_faketls),
     ("GET", r"/agent/ca\.pem", h_agent_ca),
 ]
 

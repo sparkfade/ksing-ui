@@ -46,7 +46,7 @@ import urllib.request
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1085,6 +1085,12 @@ def load_servers(base):
         srv.setdefault("domain6", "")          # IPv6 域名 (acme 双栈/纯 IPv6; 需 AAAA 记录)
         srv.setdefault("ip_mode", "dual")      # dual=双栈 / ipv4=仅IPv4 / ipv6=仅IPv6
         srv.setdefault("cert_mode", "")        # acme / selfip / unsafe
+        srv.setdefault("self_cert_domain", "")  # selfip: 证书模仿的目标域名
+        srv.setdefault("self_cert_status", "")
+        srv.setdefault("self_cert_error", "")
+        srv.setdefault("self_cert_dns", [])
+        srv.setdefault("self_cert_pin", "")
+        srv.setdefault("self_cert_at", 0)
         srv.setdefault("acme_email", "")
         srv.pop("sni", None)                   # 伪装 SNI 已废弃: acme 用域名, 自签用全局设置
         srv.pop("address", None)               # 订阅地址不再手填: 域名或上报 IP
@@ -1144,11 +1150,13 @@ def server_addr(srv, family="ipv4"):
 
 
 def server_sni(s, srv, family="ipv4"):
-    """节点 SNI: acme 即对应协议族域名; 自签模式用全局伪装 SNI (可为空)"""
+    """节点 SNI: acme 用对应协议族域名；新自签模式优先用证书目标域名。"""
     if srv.get("cert_mode") == "acme":
         domain = effective_family_domain(srv, family)
         if domain:
             return domain
+    if srv.get("cert_mode") == "selfip" and srv.get("self_cert_domain"):
+        return srv["self_cert_domain"]
     return s.get("sni") or ""
 
 
@@ -2411,6 +2419,12 @@ def cmd_srv(args):
         if ip_mode == "dual" and domain and not domain6:
             domain6 = derive_v6_domain(domain)  # 双栈: IPv6 域名自动派生首段 -v6
         cert_mode = args.cert_mode or ("acme" if (domain or domain6) else "")
+        self_cert_domain = (args.self_cert_domain or "").strip().lower().rstrip(".")
+        if cert_mode == "selfip":
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+", self_cert_domain):
+                die("selfip 模式必须提供有效的 --self-cert-domain 目标域名")
+        else:
+            self_cert_domain = ""
         if not cert_mode:
             die("未绑定域名时必须显式选择 --cert-mode selfip 或 unsafe")
         if domain and domain6 and domain == domain6:
@@ -2429,6 +2443,7 @@ def cmd_srv(args):
             "port": args.port, "traffic_multiplier_pct": args.traffic_multiplier,
             "domain": domain, "domain6": domain6,
             "ip_mode": ip_mode, "cert_mode": cert_mode,
+            "self_cert_domain": self_cert_domain,
             "acme_email": args.acme_email or "",
             "dns_managed": bool(args.dns_managed and cert_mode == "acme"),
             "users": users, "users_mode": "selected" if users else "all",
@@ -2592,7 +2607,8 @@ def main():
     pa.add_argument("--ip-mode", choices=["dual", "ipv4", "ipv6"], default="dual",
                     help="节点网络: dual=双栈(默认) ipv4=仅IPv4 ipv6=纯IPv6")
     pa.add_argument("--cert-mode", choices=["acme", "selfip", "unsafe"],
-                    help="证书模式: acme=域名正式证书(默认) selfip=IP自签 unsafe=自签(不安全)")
+                    help="证书模式: acme=域名正式证书(默认) selfip=目标域名自签 unsafe=自签(不安全)")
+    pa.add_argument("--self-cert-domain", help="selfip 模式的目标域名，用于证书 SAN/CN 与 SNI")
     pa.add_argument("--acme-email", help="ACME 账号邮箱")
     pa.add_argument("--dns-managed", action="store_true",
                     help="面板自动管理 Cloudflare DNS (需先 set --cf-api-token)")

@@ -5,7 +5,7 @@
       <div class="spacer"></div>
       <Button small @click="load" :loading="loading">刷新</Button>
     </div>
-    <p class="page-sub">证书由节点上的 sing-box 自动申请与续签（Let's Encrypt ACME）；域名证书需在添加节点时绑定域名。</p>
+    <p class="page-sub">ACME 域名证书由节点 sing-box 自动申请与续签；自签证书由目标域名脚本生成，DNS 与 pin 见「服务器节点」。</p>
 
     <div class="card">
       <Spinner v-if="loading && !certs.length" />
@@ -33,7 +33,7 @@
               </td>
               <td class="cert-domain-cell">
                 <div class="cert-fam" :title="c.domain || undefined">
-                  <span class="mono cert-domain">{{ c.domain || (c.cert_mode === 'acme' ? '未配置 IPv4 域名' : 'IP 模式') }}</span>
+                  <span class="mono cert-domain">{{ c.domain || (c.cert_mode === 'acme' ? '未配置 IPv4 域名' : c.self_cert_domain || 'IP 模式') }}</span>
                   <span v-if="c.cert_mode === 'acme' && c.ip_status?.ipv4.enabled" class="rr" :class="rrCls(c.ip_status.ipv4)" :title="c.ip_status.ipv4.active ? 'A 记录正常' : c.ip_status.ipv4.error || '等待检测'">A</span>
                 </div>
                 <div v-if="c.domain6 || c.ip_status?.ipv6.enabled" class="cert-fam" :title="c.domain6 || undefined">
@@ -46,7 +46,16 @@
                   >AAAA</span>
                 </div>
               </td>
-              <td><Badge :color="modeColor(c.cert_mode)">{{ modeLabel(c.cert_mode) }}</Badge></td>
+              <td><Badge :color="modeColor(c.cert_mode)">{{ modeLabel(c.cert_mode) }}</Badge>
+                <div v-if="c.cert_mode === 'selfip'" class="faint meta-line">
+                  <template v-if="c.self_cert_status === 'ready'">
+                    DNS: {{ c.self_cert_dns?.join(', ') || '未记录' }}<br />
+                    <code class="pin-value" :title="c.self_cert_pin">{{ c.self_cert_pin || 'SPKI pin 未记录' }}</code>
+                  </template>
+                  <template v-else-if="c.self_cert_status === 'failed'">生成失败：{{ c.self_cert_error || '未知原因' }}</template>
+                  <template v-else>等待节点生成并上报</template>
+                </div>
+              </td>
               <td class="muted issuer-cell" :title="c.issuer || undefined">{{ c.issuer || '-' }}</td>
               <td class="mono">{{ c.not_after ? fmtTime(c.not_after) : '-' }}</td>
               <td><Badge :color="statusColor(c.status)">{{ statusText(c) }}</Badge></td>
@@ -117,6 +126,7 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <style scoped>
+.pin-value { display: inline-block; max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .cert-fam {
   display: flex;
   align-items: center;

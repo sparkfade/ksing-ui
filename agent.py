@@ -42,7 +42,7 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 MAX_AGENT_BYTES = 1024 * 1024
 MAX_CLIENT_IPS = 16  # 每用户最多保留的不同来源
 MAX_REPORT_CLIENT_IPS = 16000
@@ -617,7 +617,22 @@ def restart_singbox(relaunch=False):
 
 
 def ensure_cert_files(cfg):
-    """配置引用本地证书文件但文件缺失时(如面板切换了证书模式), 按节点元信息补生成"""
+    """配置引用本地证书文件但文件缺失时(如面板切换了证书模式), 用目标域名证书脚本补生成。"""
+    error = None
+    try:
+        _ensure_cert_files(cfg)
+    except Exception as e:  # noqa: BLE001
+        error = str(e)
+        try:
+            with open(os.path.join(DIR, "faketls.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "failed", "error": error[:500]}, f)
+            os.chmod(os.path.join(DIR, "faketls.json"), 0o600)
+        except OSError:
+            pass
+        raise RuntimeError(error)
+
+
+def _ensure_cert_files(cfg):
     try:
         tls = cfg["inbounds"][0]["tls"]
         cert, key = tls["certificate_path"], tls["key_path"]
@@ -627,20 +642,36 @@ def ensure_cert_files(cfg):
         return
     meta = api_json("GET", "/agent/node-meta")
     mode = meta.get("cert_mode", "unsafe")
+    if mode == "selfip":
+        domain = meta.get("self_cert_domain") or ""
+        if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+", domain):
+            raise RuntimeError("自签证书缺少有效的目标域名，请先在面板填写")
+        script = os.path.join(DIR, "faketls.sh")
+        if not os.path.isfile(script):
+            data = api("GET", "/agent/faketls.sh", max_bytes=1024 * 1024)
+            fd, tmp = tempfile.mkstemp(prefix=".faketls-", suffix=".sh", dir=DIR)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.chmod(tmp, 0o700)
+                os.replace(tmp, script)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        r = subprocess.run(["bash", script, domain, DIR], capture_output=True, text=True, timeout=90)
+        if r.returncode != 0:
+            raise RuntimeError("生成自签证书失败: %s" % (r.stderr or r.stdout).strip()[-300:])
+        log("已用目标域名 %s 生成节点证书" % domain)
+        return
     sni = meta.get("sni") or "anytls.example.com"
-    ips = query_public_ips() if mode == "selfip" else {"ipv4": "", "ipv6": ""}
-    subj = ips["ipv4"] or ips["ipv6"] or sni
     cmd = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-           "-nodes", "-days", "3650", "-subj", "/CN=%s" % subj]
-    sans = [ip for ip in (ips["ipv4"], ips["ipv6"]) if ip]
-    if sans:
-        cmd += ["-addext", "subjectAltName=" + ",".join("IP:%s" % ip for ip in sans)]
-    cmd += ["-keyout", key, "-out", cert]
+           "-nodes", "-days", "3650", "-subj", "/CN=%s" % sni,
+           "-keyout", key, "-out", cert]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError("生成自签证书失败: %s" % (r.stderr or "").strip()[:200])
     os.chmod(key, 0o600)
-    log("已补生成节点证书 (mode=%s, CN=%s)" % (mode, subj))
+    log("已补生成节点证书 (mode=%s, CN=%s)" % (mode, sni))
 
 
 _PUBLIC_ENDPOINTS = {
@@ -670,7 +701,6 @@ def query_public_ips(families=("ipv4", "ipv6")):
 
 def query_public_ip():
     return query_public_ips()["ipv4"]
-
 
 _PUBLIC_IPS = {"value": {"ipv4": "", "ipv6": ""},
                "at": {"ipv4": 0.0, "ipv6": 0.0},
@@ -852,7 +882,7 @@ def singbox_running():
 
 
 def cert_info():
-    """采集节点证书状态: acme 模式扫 certmagic 存储目录 (新/旧两种布局), 否则读 $DIR/cert.pem"""
+    """采集节点证书状态和自签证书生成结果；DNS 与 pin 从生成脚本的结果文件读取。"""
     import glob
     candidates = glob.glob(os.path.join(DIR, "acme", "certificates", "*", "*", "*.crt"))  # certmagic 现行布局
     candidates += glob.glob(os.path.join(DIR, "acme", "*", "sites", "*", "*.crt"))        # 旧版布局
@@ -879,7 +909,21 @@ def cert_info():
                 best = {"not_after": exp, "issuer": issuer}
         except Exception:  # noqa: BLE001
             continue
-    return best
+    self_cert = None
+    try:
+        with open(os.path.join(DIR, "faketls.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        if isinstance(info, dict) and info.get("status") == "failed" and info.get("error"):
+            self_cert = {"status": "failed", "error": str(info["error"])[:500]}
+        elif isinstance(info, dict) and re.fullmatch(r"[A-Za-z0-9+/]{43}=", info.get("spki_pin") or ""):
+            self_cert = {"status": "ready", "domain": info.get("domain") or "",
+                         "dns": info.get("dns") if isinstance(info.get("dns"), list) else [],
+                         "spki_pin": info["spki_pin"]}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        self_cert = {"status": "failed", "error": "faketls.json 损坏或不可读"}
+    return {"cert": best, "self_cert": self_cert} if self_cert is not None else best
 
 
 def flush_traffic_before_restart(state):
@@ -1244,9 +1288,12 @@ def _report(state, require_snapshot=False):
     body["public_ipv6"] = public_ips["ipv6"]
     if public_ips["ipv4"] or public_ips["ipv6"]:
         body["public_ip"] = public_ips["ipv4"] or public_ips["ipv6"]  # 兼容旧面板
-    ci = cert_info()
+    info = cert_info()
+    ci = info.get("cert") if isinstance(info, dict) and "cert" in info else info
     if ci:
         body["cert"] = ci
+    if isinstance(info, dict) and info.get("self_cert"):
+        body["self_cert"] = info["self_cert"]
     connections = None
     if running:
         try:

@@ -122,6 +122,12 @@ export interface ServerItem {
   traffic?: TrafficStat
   domain: string
   cert_mode: '' | 'acme' | 'selfip' | 'unsafe'
+  self_cert_domain?: string
+  self_cert_status?: '' | 'ready' | 'failed'
+  self_cert_error?: string
+  self_cert_dns?: string[]
+  self_cert_pin?: string
+  self_cert_at?: number
   acme_email: string
   cert_not_after: number
   cert_issuer: string
@@ -177,6 +183,12 @@ export interface CertItem {
   domain6: string
   ip_status?: { ipv4: FamilyStatus; ipv6: FamilyStatus }
   cert_mode: '' | 'acme' | 'selfip' | 'unsafe'
+  self_cert_domain?: string
+  self_cert_status?: '' | 'ready' | 'failed'
+  self_cert_error?: string
+  self_cert_dns?: string[]
+  self_cert_pin?: string
+  self_cert_at?: number
   issuer: string
   not_after: number
   days_left: number | null

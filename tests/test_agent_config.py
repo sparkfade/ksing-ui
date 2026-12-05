@@ -50,6 +50,37 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertEqual(self.agent._build_traffic_snapshot({"alice": [1000, 0]}, "first-core")["stats"],
                          {"alice": [1000, 0]})
 
+    def test_certificate_regeneration_uses_target_domain_script_and_reports_failure(self):
+        cfg = {"inbounds": [{"tls": {"certificate_path": str(self.dir / "cert.pem"),
+                                     "key_path": str(self.dir / "key.pem")}}]}
+        self.get.return_value = {"cert_mode": "selfip", "self_cert_domain": "Example.COM"}
+        (self.dir / "faketls.sh").write_text("#!/bin/sh\n")
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "DNS lookup failed")) as run:
+            with self.assertRaisesRegex(RuntimeError, "DNS lookup failed"):
+                self.agent.ensure_cert_files(cfg)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[:2], ["bash", str(self.dir / "faketls.sh")])
+            self.assertEqual(cmd[2:], ["Example.COM", str(self.dir)])
+            self.assertEqual(run.call_args.kwargs["timeout"], 90)
+        (self.dir / "faketls.sh").unlink()
+        with patch.object(self.agent.os.path, "isfile", side_effect=lambda p: p not in
+                          (str(self.dir / "faketls.sh"), str(self.dir / "cert.pem"), str(self.dir / "key.pem"))), \
+                patch.object(self.agent, "api", return_value=b"#!/bin/sh\n") as download, \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.agent.ensure_cert_files(cfg)
+            download.assert_called_once_with("GET", "/agent/faketls.sh", max_bytes=1024 * 1024)
+            self.assertEqual((self.dir / "faketls.sh").stat().st_mode & 0o777, 0o700)
+            self.assertEqual(run.call_args.args[0][2:], ["Example.COM", str(self.dir)])
+        with open(self.dir / "faketls.json", "w") as f:
+            json.dump({"domain": "example.com", "dns": ["192.0.2.1"], "spki_pin": "A" * 43 + "="}, f)
+        info = self.agent.cert_info()
+        self.assertEqual(info["self_cert"]["status"], "ready")
+        self.assertEqual(info["self_cert"]["dns"], ["192.0.2.1"])
+        self.assertIsNone(info["cert"])
+        with open(self.dir / "faketls.json", "w") as f:
+            f.write("{")
+        self.assertEqual(self.agent.cert_info()["self_cert"]["status"], "failed")
+
     def test_first_report_sends_public_ip_without_a_stats_listener(self):
         self.enter_patch("cached_public_ips", return_value={"ipv4": "192.0.2.10", "ipv6": ""})
         self.agent.report({})
