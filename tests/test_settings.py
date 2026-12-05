@@ -16,6 +16,8 @@ import access_logs
 import sbtool
 import server
 import subscription_templates
+import telegram_node_alerts
+import telegram_reports
 
 
 class SettingsHTTPTests(unittest.TestCase):
@@ -208,6 +210,86 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/users", token=self.admin,
                                       body={"name": "alice"})[0], 200)
         self.assertEqual(connections(), [])
+
+    def test_telegram_settings_and_delivery_test_are_admin_only_and_write_only(self):
+        path = "/api/telegram"
+        for method, url, body in (("GET", path, None), ("PUT", path, {}), ("POST", path + "/test", {})):
+            self.assertEqual(self.request(method, url, body=body)[0], 401)
+            self.assertEqual(self.request(method, url, body=body, token=self.user)[0], 403)
+        token = "987654321:" + "testBotSecret_0123456789"
+        chat = "-1001234567890"
+        cfg = {"enabled": True, "bot_token": token, "chat_id": chat, "timezone": "UTC", "send_time": "00:10"}
+        initial = json.loads(self.request("GET", path, token=self.admin)[2])
+        self.assertFalse(initial["enabled"])
+        self.assertFalse(initial["alerts_enabled"])
+        self.assertEqual(self.request("PUT", path, body={"alerts_enabled": True}, token=self.admin)[0], 400)
+        for change in ({"chat_id": ""}, {"bot_token": "fake"}, {"timezone": "Not_A_Timezone"},
+                       {"send_time": "24:30"}, {"enabled": "false"}, {"alerts_enabled": "false"}):
+            code, _, payload = self.request("PUT", path, body={**cfg, **change}, token=self.admin)
+            self.assertEqual(code, 400)
+            self.assertNotIn(token, payload)
+
+        code, headers, payload = self.request("PUT", path, body=cfg, token=self.admin)
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn(token, payload)
+        self.assertTrue(json.loads(payload)["bot_token_set"])
+        self.assertEqual(json.loads(payload)["send_time"], "00:10")
+        self.assertNotIn(token, self.request("GET", "/api/settings", token=self.admin)[2])
+        self.assertNotIn(token, self.request("GET", path, token=self.admin)[2])
+        self.assertNotIn(token, self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])
+        cfg_path = Path(sbtool.paths(self.base)["settings"])
+        original = cfg_path.read_bytes()
+        self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+        with patch.object(telegram_reports, "send_message") as send:
+            self.assertEqual(self.request("POST", path + "/test", body={}, token=self.admin)[0], 200)
+            send.assert_called_once_with(token, chat, telegram_reports.TEST_MESSAGE)
+            send.reset_mock()
+            self.assertEqual(self.request("POST", path + "/test", body={"chat_id": "@sample_channel"},
+                                          token=self.admin)[0], 200)
+            send.assert_called_once_with(token, "@sample_channel", telegram_reports.TEST_MESSAGE)
+        self.assertEqual(cfg_path.read_bytes(), original)
+        self.assertIsNone(json.loads(self.request("GET", path, token=self.admin)[2])["last_attempt"])
+
+        self.presence_report(self.NODE_TOKEN, stats={"alice": [1, 2]})
+        self.assertIn("telegram_daily", sbtool.load_traffic(self.base))
+        self.assertNotIn("telegram_daily", json.loads(self.request("GET", "/api/traffic", token=self.admin)[2]))
+        code, _, payload = self.request("PUT", path, body={"enabled": False, "bot_token": ""}, token=self.admin)
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(payload)["bot_token_set"])
+
+    def test_alerts_only_use_fresh_bool_core_reports_without_starting_daily_tracking(self):
+        cfg = {"alerts_enabled": True, "bot_token": "123456789:testBotSecret0123456789", "chat_id": "-1001234567890"}
+        path = "/api/telegram"
+        code, _, payload = self.request("PUT", path, body=cfg, token=self.admin)
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(payload)["alerts_enabled"])
+        self.assertFalse(json.loads(payload)["enabled"])
+        at = server.time.time()
+        with patch.object(telegram_reports, "send_message") as send:
+            def report(elapsed, state):
+                with patch.object(server.time, "time", return_value=at + elapsed):
+                    self.presence_report(self.NODE_TOKEN, stats={"alice": [1, 0]}, sb_running=state)
+                telegram_node_alerts.publish_alerts(self.base, at + elapsed)
+
+            report(0, True)
+            report(30, True)  # baseline
+            report(45, False)
+            report(75, "false")  # a malformed value cannot be the confirming sample
+            send.assert_not_called()
+            srv = sbtool.load_servers(self.base)[self.SID]
+            self.assertEqual(srv["sb_running_at"], at + 45)
+            report(90, False)
+            send.assert_called_once()
+            self.assertIn("核心停止：selector", send.call_args.args[2])
+            report(105, True)
+            report(135, True)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("核心恢复：selector", send.call_args.args[2])
+        status = json.loads(self.request("GET", path, token=self.admin)[2])
+        self.assertIsNone(status["last_attempt"])
+        self.assertEqual(status["last_alert_attempt"]["status"], "sent")
+        self.assertNotIn("telegram_daily", sbtool.load_traffic(self.base))
 
     def test_access_logs_are_opt_in_admin_only_and_count_separately_by_node(self):
         path, upload = "/api/users/alice/access", "/agent/access"

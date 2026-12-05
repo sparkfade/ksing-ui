@@ -25,6 +25,7 @@ sbtool - sing-box AnyTLS 入站 + Shadowsocks 出站分流 配置生成与规则
 import argparse
 import base64
 import concurrent.futures as cf
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -44,9 +45,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python 3.8: 日报仍可用 UTC，其他时区需 Python 3.9+
+    ZoneInfo = None
+
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.7.3"
+VERSION = "1.8.0"
+NODE_HEARTBEAT_TTL = 120
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1934,6 +1941,45 @@ class TrafficEpochChanged(Exception):
     """报告属于被替换的账本，节点须重新建立本地统计基线。"""
 
 
+def report_timezone(name):
+    if name == "UTC":
+        return timezone.utc
+    if ZoneInfo is not None and isinstance(name, str):
+        try:
+            return ZoneInfo(name)
+        except (KeyError, ValueError):
+            pass
+    raise ValueError("时区不可用，请填写 IANA 时区（如 Asia/Shanghai 或 UTC）并检查系统 tzdata")
+
+
+def _telegram_day(base, t, now):
+    """日报与本笔计费同一次落盘，不扫描旧总账，不影响未启用日报的账本。"""
+    try:
+        cfg = get_settings(base).get("telegram_report")
+        if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+            return None
+        since = cfg.get("tracking_since")
+        if type(since) not in (int, float) or not 0 < since <= now:
+            return None
+        tz = cfg.get("timezone")
+        day = datetime.fromtimestamp(now, report_timezone(tz)).date()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None  # 日报配置不会阻断正常入账
+    daily = t.get("telegram_daily")
+    if (not isinstance(daily, dict) or not isinstance(daily.get("days"), dict)
+            or (daily.get("since"), daily.get("timezone")) != (since, tz)):
+        daily = t["telegram_daily"] = {"since": since, "timezone": tz, "days": {}}
+    days = daily["days"]
+    today = day.isoformat()
+    earliest = (day - timedelta(days=1)).isoformat()
+    for old in list(days):
+        if not earliest <= old <= today:
+            del days[old]
+    if not isinstance(days.get(today), dict):
+        days[today] = {}
+    return days[today]
+
+
 def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
     """同时记用户总账、节点实际流量及其扣除的计费流量；report_id 用于重试去重。
     返回 True=本次已记账, False=重复报告已忽略。带文件锁保证并发安全"""
@@ -1952,7 +1998,10 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
             # 以本次报告入账时中控保存的节点倍率为准，agent 只上报原始增量。
             pct = load_servers(base)[sid]["traffic_multiplier_pct"] if stats else 100
             # 月重置先滚动 offset, 再累加本笔; 否则边界后的第一笔会被新 offset 吃掉。
-            changed = _roll_traffic_periods(t, load_users(base), now or time.time())
+            now = time.time() if now is None else now
+            users = load_users(base)
+            changed = _roll_traffic_periods(t, users, now)
+            daily = _telegram_day(base, t, now) if stats else None
             for name, pair in stats.items():
                 try:
                     up, down = int(pair[0]), int(pair[1])
@@ -1982,6 +2031,15 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
                 billed["down"] += billed_down
                 billed["tracked_up"] += up
                 billed["tracked_down"] += down
+                if daily is not None and (billed_up or billed_down):
+                    user = users.get(name, {})
+                    key = user.get("access_log_id") or "legacy:%s:%s" % (name, user.get("created_at") or 0)
+                    row = daily.get(key)
+                    if not isinstance(row, dict) or type(row.get("billed")) is not int:
+                        initial = name[:1]
+                        row = daily[key] = {"initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*",
+                                            "billed": 0}
+                    row["billed"] += billed_up + billed_down
                 changed = True
             if report_id:
                 sv["last_report_id"] = report_id
@@ -2483,7 +2541,7 @@ def cmd_srv(args):
             print("(无节点, 用 srv add 添加)")
             return
         for sid, srv in servers.items():
-            st = "在线" if time.time() - srv.get("last_seen", 0) < 120 else "离线"
+            st = "在线" if time.time() - srv.get("last_seen", 0) < NODE_HEARTBEAT_TTL else "离线"
             flags = "" if srv.get("enabled", True) else " [禁用]"
             print("%s  %-16s port:%-6d 倍率:%sx users:%-8s %s%s" % (
                 sid, srv["name"], srv["port"], srv["traffic_multiplier_pct"] / 100,

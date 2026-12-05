@@ -29,6 +29,7 @@ const router = createRouter({
         { path: 'routes', component: Routes },
         { path: 'rulesets', component: Rulesets },
         { path: 'content', component: () => import('@/view/Content.vue') },
+        { path: 'telegram', component: () => import('@/view/Telegram.vue') },
         { path: 'settings', component: Settings },
       ],
     },

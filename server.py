@@ -51,6 +51,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import access_logs  # noqa: E402
 import sbtool  # noqa: E402
 import subscription_templates  # noqa: E402
+import telegram_node_alerts  # noqa: E402
+import telegram_reports  # noqa: E402
 
 # sbtool 为 CLI 管道把 SIGPIPE 恢复成了默认处置(终止进程); 面板是服务进程,
 # 必须重新忽略: 客户端提前断开时写 socket 只应抛 BrokenPipeError (已被捕获),
@@ -406,7 +408,7 @@ def server_view(sid, srv, traffic=None):
         "enabled": bool(srv.get("enabled", True)),
         "created_at": srv.get("created_at", 0),
         "last_seen": srv.get("last_seen", 0),
-        "online": bool(srv.get("last_seen")) and time.time() - srv["last_seen"] < 120,
+        "online": bool(srv.get("last_seen")) and time.time() - srv["last_seen"] < sbtool.NODE_HEARTBEAT_TTL,
         "applied_hash": applied,
         "desired_hash": want,
         "synced": bool(applied and want and applied == want),
@@ -704,7 +706,7 @@ def h_status(ctx):
     nodes = sbtool.load_json_strict(sbtool.paths(BASE)["nodes"], {})
     servers = sbtool.load_servers(BASE)
     online = sum(1 for sv in servers.values()
-                 if sv.get("last_seen") and time.time() - sv["last_seen"] < 120)
+                 if sv.get("last_seen") and time.time() - sv["last_seen"] < sbtool.NODE_HEARTBEAT_TTL)
     rc = sbtool.load_json_strict(sbtool.paths(BASE)["routes"], {"rules": []})
     cat = sbtool.load_json_strict(sbtool.paths(BASE)["catalog"], {})
     return 200, {
@@ -1854,6 +1856,48 @@ def h_settings_cf_test(ctx):
     return 200, {"ok": True, "zones": zones}
 
 
+def telegram_view(cfg):
+    out = {key: cfg[key] for key in ("enabled", "alerts_enabled", "chat_id", "timezone", "send_time")}
+    out["bot_token_set"] = bool(cfg["bot_token"])
+    try:
+        out["last_attempt"] = telegram_reports.read_state(BASE) or None
+    except RuntimeError:
+        out["status_unavailable"] = True
+    try:
+        out["last_alert_attempt"] = telegram_node_alerts.last_attempt(BASE)
+    except RuntimeError:
+        out["alert_status_unavailable"] = True
+    return out
+
+
+def h_telegram_get(ctx):
+    return 200, telegram_view(telegram_reports.config(sbtool.get_settings(BASE)))
+
+
+def h_telegram_put(ctx):
+    with PROC_LOCK:
+        check_session(ctx.user, "admin")
+        path = sbtool.paths(BASE)["settings"]
+        raw = sbtool.load_json_strict(path, {})
+        try:
+            cfg = telegram_reports.updated_config(telegram_reports.config(raw), ctx.body)
+        except ValueError as e:
+            raise ApiError(str(e)) from None
+        raw["telegram_report"] = cfg
+        sbtool.save_json(path, raw)
+    return 200, telegram_view(cfg)
+
+
+def h_telegram_test(ctx):
+    try:
+        telegram_reports.send_test(telegram_reports.config(sbtool.get_settings(BASE)), ctx.body)
+    except ValueError as e:
+        raise ApiError(str(e)) from None
+    except telegram_reports.DeliveryError as e:
+        raise ApiError(str(e), 502) from None
+    return 200, {"ok": True}
+
+
 def h_settings_admin(ctx):
     b = ctx.body
     with PROC_LOCK:
@@ -2190,6 +2234,7 @@ def h_servers_config(ctx):
 
 def h_traffic(ctx):
     t = sbtool.load_traffic(BASE)
+    t.pop("telegram_daily", None)  # 日报汇总只供中控内部使用
     t["rates"] = current_rates()
     return 200, t
 
@@ -2426,7 +2471,7 @@ def h_certs(ctx):
             "self_cert_at": srv.get("self_cert_at", 0),
             "issuer": srv.get("cert_issuer", ""),
             "not_after": exp, "days_left": days, "status": status,
-            "online": bool(srv.get("last_seen")) and now - srv["last_seen"] < 120,
+            "online": bool(srv.get("last_seen")) and now - srv["last_seen"] < sbtool.NODE_HEARTBEAT_TTL,
         })
     return 200, out
 
@@ -2572,6 +2617,7 @@ def h_agent_activate(ctx):
         token = sbtool.gen_server_token()
         srv["token_hash"] = sbtool.hash_server_token(token)
         srv.pop("install_hash", None)  # 烧毁: 一次性
+        srv.update(last_seen=0, sb_running=None, sb_running_at=0, sb_running_since=0)
         sbtool.save_servers(BASE, servers)
     return 200, {"ok": True, "token": token}
 
@@ -2658,8 +2704,8 @@ def h_agent_report(ctx):
             fields["reported_ipv4"] = reported_ipv4
         if reported_ipv6 is not None:
             fields["reported_ipv6"] = reported_ipv6
-    if "sb_running" in b:  # 旧 agent 无此字段时保留未知, 不误报核心停止
-        fields["sb_running"] = bool(b.get("sb_running"))
+    if type(b.get("sb_running")) is bool:  # 缺少核心状态或值非法时不刷新核心观测
+        fields["sb_running"] = b["sb_running"]
     snapshot = b.get("online_users")
     if fields.get("sb_running") is False:
         fields.update(online_users=[], presence_at=now)
@@ -2713,6 +2759,14 @@ def h_agent_report(ctx):
         sid, srv, _ = auth_agent(ctx.headers)
         if sid != ctx.sid:
             raise ApiError("令牌无效", 401)
+        if "sb_running" in fields:
+            at = time.time()
+            prev_at = srv.get("sb_running_at") or 0
+            since = at
+            if srv.get("sb_running") is fields["sb_running"] and prev_at \
+                    and 0 <= at - prev_at < sbtool.NODE_HEARTBEAT_TTL:
+                since = srv.get("sb_running_since") or prev_at
+            fields.update(sb_running_at=at, sb_running_since=since)
         snapshot_srv = touch_server(sid, **fields)
         try:
             # 近 90 天下发过的用户可补报，但已经删除的用户不再进入账本。
@@ -3074,6 +3128,9 @@ ROUTES = [
     ("PUT", r"/api/settings/templates/(singbox|mihomo)", h_sub_template_put, "admin"),
     ("POST", r"/api/settings/admin", h_settings_admin, "admin"),
     ("POST", r"/api/settings/cf_test", h_settings_cf_test, "admin"),
+    ("GET", r"/api/telegram", h_telegram_get, "admin"),
+    ("PUT", r"/api/telegram", h_telegram_put, "admin"),
+    ("POST", r"/api/telegram/test", h_telegram_test, "admin"),
     ("GET", r"/api/content/announcement", h_announcement_get, "admin"),
     ("PUT", r"/api/content/announcement", h_announcement_put, "admin"),
     ("GET", r"/api/content/docs", h_docs_list, "admin"),
@@ -3610,11 +3667,13 @@ def main():
     listen = args.listen or s.get("panel_listen") or "::"
     port = args.port or int(s.get("panel_port") or 8080)
     get_secret()
-    threading.Thread(target=_janitor, daemon=True).start()
     if ":" in listen:
         srv = V6Server((listen, port), Handler)
     else:
         srv = LimitedHTTPServer((listen, port), Handler)
+    threading.Thread(target=_janitor, daemon=True).start()
+    threading.Thread(target=telegram_reports.run, args=(BASE,), name="telegram-reports", daemon=True).start()
+    threading.Thread(target=telegram_node_alerts.run, args=(BASE,), name="telegram-node-alerts", daemon=True).start()
     print("%s v%s 面板已启动: http://[%s]:%d (数据目录 %s)" % (PANEL_NAME, PANEL_VERSION, listen, port, BASE))
     if not s.get("admin_pass_hash"):
         print("首次运行: 请打开面板页面设置管理员密码")

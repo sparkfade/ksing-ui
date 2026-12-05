@@ -96,6 +96,7 @@ const navs = [
     group: '系统',
     items: [
       { to: '/content', label: '广播与文档', icon: '▤' },
+      { to: '/telegram', label: 'Telegram 通知', icon: '➤' },
       { to: '/settings', label: '设置', icon: '⚙' },
     ],
   },
