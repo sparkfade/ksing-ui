@@ -552,6 +552,33 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertFalse(any(r.get("auth_user") for r in configs(other)["route"]["rules"]))
         self.assertEqual(len(self.routes()["rules"]), 2)
 
+    def test_removing_a_users_rule_from_one_node_keeps_the_other_node_and_its_priority(self):
+        second = "dddd1234"
+        nodes = sbtool.load_servers(self.base)
+        nodes[second] = {**nodes[self.SID], "name": "second"}
+        sbtool.save_servers(self.base, nodes)
+        all_nodes = self.add_route(users=["alice"], domain=["all.example"], outbound="direct")
+        both = self.add_route(users=["alice"], nodes=[self.SID, second], domain=["both.example"], action="reject")
+        only_second = self.add_route(users=["alice"], nodes=[second], domain=["second.example"], outbound="direct")
+        for sid, index in ((self.SID, both), (second, only_second)):
+            self.assertEqual(self.request("POST", "/api/routes/move", token=self.admin, body={
+                "index": index, "dir": -1, "node": sid, "order_version": self.routes()["order_version"],
+            })[0], 200)
+        before = self.routes()
+        self.assertEqual(before["node_orders"], {self.SID: [both, all_nodes], second: [all_nodes, only_second, both]})
+        # 用户抽屉从一个节点移除共享规则，用已有版本保护的更新接口缩窄范围。
+        payload = {**before["rules"][both], "nodes": [second], "version": before["rule_versions"][both]}
+        path = f"/api/routes/{both}"
+        self.assertEqual(self.request("PUT", path, token=self.admin, body=payload)[0], 200)
+        self.assertEqual(self.request("PUT", path, token=self.admin, body=payload)[0], 409)
+        after = self.routes()
+        self.assertEqual(after["node_orders"], {self.SID: [all_nodes], second: [all_nodes, only_second, both]})
+        self.assertEqual(after["rules"][both], {**before["rules"][both], "nodes": [second]})
+        def user_domains(sid):
+            return [r["domain"] for r in sbtool.build_server_config(self.base, sid)[0]["route"]["rules"] if r.get("auth_user") == "alice"]
+        self.assertEqual(user_domains(self.SID), ["all.example"])
+        self.assertEqual(user_domains(second), ["all.example", "second.example", "both.example"])
+
     def test_user_usage_details_mix_billing_history_and_live_nodes_without_credentials(self):
         path = "/api/users/alice/usage"
         self.assertEqual(self.request("GET", path)[0], 401)

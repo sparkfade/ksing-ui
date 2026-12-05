@@ -1,69 +1,98 @@
 <template>
   <div>
     <Spinner v-if="loading" />
-    <Empty v-else-if="!scopedRules.length" text="暂无专属规则" />
-    <div v-else class="rule-list">
-      <div v-for="{ rule: r, index } in scopedRules" :key="index" class="rule-row">
-        <div class="rule-cond">
-          <span v-for="s in r.rule_set" :key="'s' + s" class="chip purple">{{ s }}</span>
-          <span v-for="u in r.users" :key="'u' + u" class="chip green">{{ u }}</span>
-          <span v-for="n in r.nodes" :key="'n' + n" class="chip">⛁ {{ serverName(n) }}</span>
-          <span v-for="t in condText(r)" :key="t" class="chip">{{ t }}</span>
-          <span v-if="!r.rule_set?.length && !condText(r).length" class="muted">全部流量</span>
+    <p v-else-if="loadError" class="muted" role="alert">
+      {{ loadError }} <Button small @click="load">重试</Button>
+    </p>
+    <template v-else>
+      <p v-if="userName" class="scope-note muted">
+        指定此用户的规则按节点分组。不限节点的规则单独列出，仍会参与各节点匹配；
+        完整匹配顺序可在 <RouterLink to="/routes">分流规则</RouterLink> 查看。
+      </p>
+      <section v-for="group in ruleGroups" :key="group.sid" :aria-label="group.title"
+        class="rule-list" :class="{ 'rule-group': userName }">
+        <div v-if="userName" class="group-head row wrap">
+          <h5>{{ group.title }}</h5>
+          <code v-if="group.server" class="scope-chip muted">{{ group.sid }}</code>
+          <Badge color="dim">{{ group.entries.length }} 条</Badge>
+          <Badge v-if="group.server?.enabled === false" color="yellow">已禁用</Badge>
+          <Badge v-if="group.server && !assignedToUser(group.server)" color="dim">未分配给此用户</Badge>
+          <div class="spacer"></div>
+          <Button v-if="!group.sid || group.server" small :disabled="saving" @click="openAdd(group.sid)">添加规则</Button>
         </div>
-        <Badge v-if="r.action === 'reject'" color="red">拒绝</Badge>
-        <Badge v-else :color="r.outbound === 'direct' ? 'dim' : 'cyan'">{{ r.outbound }}</Badge>
-        <Badge v-if="r.dns" color="purple">dns:{{ r.dns }}</Badge>
-        <div class="row rule-acts">
-          <Button small :disabled="saving" @click="openEdit(index)">编辑</Button>
-          <Button small variant="danger" :disabled="saving" @click="delRule(index)">删除</Button>
-        </div>
-      </div>
-    </div>
-
-    <h4 ref="editorHeading" class="add-title">{{ editing ? `编辑第 ${editing.index + 1} 条规则` : '添加规则' }}</h4>
-    <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
-    <p v-else-if="editing" class="muted">保留原有优先级、用户和节点范围。如需调整范围，请到「分流规则」页编辑。</p>
-    <p class="muted">不填匹配条件即对范围内的全部流量执行动作。</p>
-    <div class="form-grid">
-      <div class="fw">
-        <span class="lbl">规则集<i class="hint">搜索选择；未下载项点击后自动下载</i></span>
-        <div v-if="form.rule_set.length" style="margin-bottom: 6px">
-          <span v-for="s in form.rule_set" :key="s" class="chip purple">
-            {{ s }}
-            <b class="x" @click="form.rule_set = form.rule_set.filter((x) => x !== s)">×</b>
-          </span>
-        </div>
-        <input v-model="setSearch" class="rs-input" placeholder="搜索规则集，如 geosite-cn" @input="searchSets" />
-        <div v-if="setResults.length" class="rs-list">
-          <div v-for="r in setResults" :key="r.tag" class="rs-item" @click="pickSet(r)">
-            <span class="mono">{{ r.tag }}</span>
-            <span class="row" style="gap: 6px">
-              <Badge v-if="downloading === r.tag" color="yellow">下载中…</Badge>
-              <Badge v-else-if="r.downloaded === false" color="yellow">未下载</Badge>
-              <Badge color="dim">{{ r.source }}</Badge>
-            </span>
+        <p v-if="userName && !group.entries.length" class="group-empty muted">此范围暂无规则。</p>
+        <Empty v-else-if="!group.entries.length" text="暂无专属规则" />
+        <div v-for="entry in group.entries" :key="entry.index" class="rule-row">
+          <div class="rule-cond">
+            <span v-for="s in entry.rule.rule_set" :key="'s' + s" class="chip purple">{{ s }}</span>
+            <span v-for="t in condText(entry.rule)" :key="t" class="chip">{{ t }}</span>
+            <span v-if="!entry.rule.rule_set?.length && !condText(entry.rule).length" class="muted">全部流量</span>
+            <template v-if="!userName || sharedUserRule(entry.rule)">
+              <span v-for="u in entry.rule.users" :key="'u' + u" class="chip green">{{ u }}</span>
+            </template>
+            <span v-if="!userName || (entry.rule.nodes?.length ?? 0) > 1" class="scope-chip muted">{{ scopeText(entry.rule) }}</span>
+          </div>
+          <Badge v-if="entry.rule.action === 'reject'" color="red">拒绝</Badge>
+          <Badge v-else :color="entry.rule.outbound === 'direct' ? 'dim' : 'cyan'">{{ entry.rule.outbound }}</Badge>
+          <Badge v-if="entry.rule.dns" color="purple">dns:{{ entry.rule.dns }}</Badge>
+          <span v-if="sharedUserRule(entry.rule)" class="scope-chip muted">多用户共享 · 请在分流规则页管理</span>
+          <div v-else class="row rule-acts">
+            <Button small :disabled="saving" @click="openEdit(entry)">编辑</Button>
+            <Button small variant="danger" :disabled="saving" @click="delRule(entry, group.sid)">
+              {{ canDetach(entry.rule, group.sid) ? '从本节点移除' : '删除' }}
+            </Button>
           </div>
         </div>
+      </section>
+    </template>
+
+    <section v-if="editing || addSid !== null" aria-label="规则编辑区">
+      <h4 ref="editorHeading" tabindex="-1" class="add-title">
+        {{ editing ? `编辑第 ${editing.entry.index + 1} 条规则 · ${scopeText(editing.entry.rule)}` : `添加规则${userName ? ` · ${groupTitle(addSid ?? '')}` : ''}` }}
+      </h4>
+      <p v-if="editing?.stale" class="muted" role="status">列表已变化，当前草稿未保存。请重新打开该规则后编辑。</p>
+      <p v-else-if="editing" class="muted">保留原有优先级、用户和节点范围。修改对该规则的所有生效节点有效。</p>
+      <p class="muted">不填匹配条件即对范围内的全部流量执行动作。</p>
+      <div class="form-grid">
+        <div class="fw">
+          <span class="lbl">规则集<i class="hint">搜索选择；未下载项点击后自动下载</i></span>
+          <div v-if="form.rule_set.length" style="margin-bottom: 6px">
+            <span v-for="s in form.rule_set" :key="s" class="chip purple">
+              {{ s }}
+              <b class="x" @click="form.rule_set = form.rule_set.filter((x) => x !== s)">×</b>
+            </span>
+          </div>
+          <input v-model="setSearch" class="rs-input" placeholder="搜索规则集，如 geosite-cn" @input="searchSets" />
+          <div v-if="setResults.length" class="rs-list">
+            <div v-for="r in setResults" :key="r.tag" class="rs-item" @click="pickSet(r)">
+              <span class="mono">{{ r.tag }}</span>
+              <span class="row" style="gap: 6px">
+                <Badge v-if="downloading === r.tag" color="yellow">下载中…</Badge>
+                <Badge v-else-if="r.downloaded === false" color="yellow">未下载</Badge>
+                <Badge color="dim">{{ r.source }}</Badge>
+              </span>
+            </div>
+          </div>
+        </div>
+        <Input v-model="form.domain" label="域名" hint="逗号分隔" placeholder="example.com, google.com" />
+        <Input v-model="form.domain_suffix" label="域名后缀" hint="逗号分隔" placeholder="google.com" />
+        <Input v-model="form.domain_keyword" label="域名关键字" hint="逗号分隔" placeholder="google" />
+        <Input v-model="form.domain_regex" textarea :rows="2" label="域名正则" hint="一行一个表达式" placeholder="^.*\.google\..*$" />
+        <Input v-model="form.ip_cidr" label="IP CIDR" hint="逗号分隔" placeholder="91.108.0.0/16" />
+        <Input v-model="form.port" label="端口" hint="逗号分隔数字" placeholder="80, 443" />
+        <Select v-model="form.outbound" label="出站" :options="outboundOptions" :disabled="reject" />
+        <div class="field-row">
+          <Toggle v-model="reject" label="拒绝该流量 (reject)" />
+        </div>
+        <Select v-model="form.dns" label="DNS 分流" :options="DNS_OPTIONS" />
       </div>
-      <Input v-model="form.domain" label="域名" hint="逗号分隔" placeholder="example.com, google.com" />
-      <Input v-model="form.domain_suffix" label="域名后缀" hint="逗号分隔" placeholder="google.com" />
-      <Input v-model="form.domain_keyword" label="域名关键字" hint="逗号分隔" placeholder="google" />
-      <Input v-model="form.domain_regex" textarea :rows="2" label="域名正则" hint="一行一个表达式" placeholder="^.*\.google\..*$" />
-      <Input v-model="form.ip_cidr" label="IP CIDR" hint="逗号分隔" placeholder="91.108.0.0/16" />
-      <Input v-model="form.port" label="端口" hint="逗号分隔数字" placeholder="80, 443" />
-      <Select v-model="form.outbound" label="出站" :options="outboundOptions" :disabled="reject" />
-      <div class="field-row">
-        <Toggle v-model="reject" label="拒绝该流量 (reject)" />
+      <div class="row" style="margin-top: 14px; justify-content: flex-end">
+        <Button v-if="editing || userName" :disabled="saving" @click="resetEditor">取消{{ editing ? '编辑' : '添加' }}</Button>
+        <Button variant="primary" :loading="saving" :disabled="loading || !!loadError || !!downloading || editing?.stale" @click="saveRule">
+          {{ editing ? '保存修改' : '添加规则' }}
+        </Button>
       </div>
-      <Select v-model="form.dns" label="DNS 分流" :options="DNS_OPTIONS" />
-    </div>
-    <div class="row" style="margin-top: 14px; justify-content: flex-end">
-      <Button v-if="editing" :disabled="saving" @click="resetEditor">取消编辑</Button>
-      <Button variant="primary" :loading="saving" :disabled="loading || !!downloading || editing?.stale" @click="saveRule">
-        {{ editing ? '保存修改' : '添加规则' }}
-      </Button>
-    </div>
+    </section>
   </div>
 </template>
 
@@ -89,53 +118,83 @@ const props = defineProps<{
 
 const rules = ref<RouteRule[]>([])
 const versions = ref<string[]>([])
-const nodeOrder = ref<number[]>()
+const nodeOrders = ref<RoutesData['node_orders']>({})
 const nodeTags = ref<string[]>([])
 const servers = ref<ServerItem[]>([])
 const loading = ref(true)
+const loadError = ref('')
 const saving = ref(false)
 const setSearch = ref('')
 const setResults = ref<RulesetItem[]>([])
 const downloading = ref('')
 const editorHeading = ref<HTMLElement>()
-const editing = ref<{ index: number; version: string; stale?: boolean }>()
+type RuleEntry = { rule: RouteRule; index: number; version: string }
+type RuleGroup = { sid: string; title: string; entries: RuleEntry[]; server?: ServerItem }
+const editing = ref<{ entry: RuleEntry; stale?: boolean }>()
+const addSid = ref<string | null>(props.nodeSid ?? null)
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let formRevision = 0
 
-function newScopedRule() {
+function newScopedRule(sid: string) {
   return ruleForm({
     users: props.userName ? [props.userName] : [],
-    nodes: props.nodeSid ? [props.nodeSid] : [],
+    nodes: sid ? [sid] : [],
   })
 }
 
-const form = reactive(newScopedRule())
+const form = reactive(newScopedRule(addSid.value ?? ''))
 const reject = computed({
   get: () => form.action === 'reject',
   set: (value: boolean) => { form.action = value ? 'reject' : 'route' },
 })
 
-const scopedRules = computed(() =>
-  (nodeOrder.value ?? rules.value.map((_, index) => index))
-    .map(index => ({ rule: rules.value[index], index }))
-    .filter(({ rule }) => {
-      if (props.nodeSid) return rule.nodes?.includes(props.nodeSid) && !rule.users?.length
-      if (props.userName) return rule.users?.includes(props.userName)
-      return false
-    }),
-)
+const bySid = computed(() => new Map(servers.value.map(s => [s.sid, s])))
+const ruleGroups = computed<RuleGroup[]>(() => {
+  const entries = rules.value.map((rule, index) => ({ rule, index, version: versions.value[index] }))
+  const ordered = (sid: string) => nodeOrders.value[sid]?.map(index => entries[index]) ?? entries
+  if (!props.userName) {
+    const sid = props.nodeSid ?? ''
+    return [{ sid, title: '当前节点规则', entries: ordered(sid)
+      .filter(e => e?.rule.nodes?.includes(sid) && !e.rule.users?.length) }]
+  }
+  const name = props.userName
+  const scoped = entries.filter(({ rule }) => rule.users?.includes(name))
+  const sids = new Set([...bySid.value.keys(), ...scoped.flatMap(({ rule }) => rule.nodes ?? [])])
+  const groups = Array.from(sids, sid => ({
+    sid, title: groupTitle(sid), server: bySid.value.get(sid),
+    entries: ordered(sid).filter(e => e?.rule.users?.includes(name) && e.rule.nodes?.includes(sid)),
+  })).sort((a, b) => a.title.localeCompare(b.title, 'zh-CN') || a.sid.localeCompare(b.sid))
+  return [{ sid: '', title: groupTitle(''), entries: scoped.filter(({ rule }) => !rule.nodes?.length) }, ...groups]
+})
 
 const outboundOptions = computed(() => [
   { label: 'direct 直连', value: 'direct' },
   ...nodeTags.value.map((t) => ({ label: `节点: ${t}`, value: t })),
 ])
 
-function serverName(sid: string): string {
-  return servers.value.find((s) => s.sid === sid)?.name ?? sid
+function groupTitle(sid: string): string {
+  return sid ? bySid.value.get(sid)?.name ?? `未知节点 · ${sid}` : '所有节点'
+}
+
+function assignedToUser(server: ServerItem) {
+  return server.users_mode === 'all' || (server.users_mode === 'selected' && server.users.includes(props.userName ?? ''))
+}
+
+function scopeText(rule: RouteRule) {
+  return rule.nodes?.length ? rule.nodes.map(groupTitle).join('、') : groupTitle('')
+}
+
+function sharedUserRule(rule: RouteRule) {
+  return !!props.userName && !!rule.users?.some(name => name !== props.userName)
+}
+
+function canDetach(rule: RouteRule, sid: string) {
+  return !!props.userName && !!sid && !!rule.nodes?.includes(sid) && rule.nodes.some(node => node !== sid)
 }
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const [rc, nd, sv] = await Promise.all([
       get<RoutesData>('/api/routes'),
@@ -143,12 +202,13 @@ async function load() {
       get<ServerItem[]>('/api/servers'),
     ])
     rules.value = rc.rules
-    nodeOrder.value = props.nodeSid ? rc.node_orders[props.nodeSid] : undefined
+    nodeOrders.value = rc.node_orders
     versions.value = rc.rule_versions
+    if (editing.value && editing.value.entry.version !== versions.value[editing.value.entry.index]) editing.value.stale = true
     nodeTags.value = Object.keys(nd).sort()
     servers.value = sv
   } catch (e) {
-    toast((e as Error).message, 'error')
+    loadError.value = `读取分流规则失败：${(e as Error).message}`
   } finally {
     loading.value = false
   }
@@ -164,14 +224,27 @@ function setForm(values: ReturnType<typeof ruleForm>) {
 
 function resetEditor() {
   editing.value = undefined
-  setForm(newScopedRule())
+  addSid.value = props.nodeSid ?? null
+  setForm(newScopedRule(addSid.value ?? ''))
 }
 
-async function openEdit(index: number) {
-  editing.value = { index, version: versions.value[index] }
-  setForm(ruleForm(rules.value[index]))
+async function focusEditor() {
   await nextTick()
+  editorHeading.value?.focus({ preventScroll: true })
   editorHeading.value?.scrollIntoView({ block: 'nearest' })
+}
+
+function openAdd(sid: string) {
+  editing.value = undefined
+  addSid.value = sid
+  setForm(newScopedRule(sid))
+  void focusEditor()
+}
+
+function openEdit(entry: RuleEntry) {
+  editing.value = { entry }
+  setForm(ruleForm(entry.rule))
+  void focusEditor()
 }
 
 function searchSets() {
@@ -219,11 +292,11 @@ async function pickSet(r: RulesetItem) {
 
 async function saveRule() {
   const target = editing.value
-  if (saving.value || target?.stale) return
+  if (saving.value || loading.value || loadError.value || target?.stale) return
   saving.value = true
   try {
     const body = routeRuleBody(form)
-    if (target) await put(`/api/routes/${target.index}`, { ...body, version: target.version })
+    if (target) await put(`/api/routes/${target.entry.index}`, { ...body, version: target.entry.version })
     else await post('/api/routes', body)
     toast(target ? '规则已更新，等待节点同步' : '规则已添加，等待节点同步', 'success')
     resetEditor()
@@ -239,18 +312,25 @@ async function saveRule() {
   }
 }
 
-async function delRule(index: number) {
-  if (!(await confirmDialog(`确定删除第 ${index + 1} 条规则？`))) return
+async function delRule({ rule, index, version }: RuleEntry, sid: string) {
+  const detach = canDetach(rule, sid)
+  const message = detach
+    ? `确定从「${groupTitle(sid)}」移除第 ${index + 1} 条规则？其他节点上的这条规则会保留。`
+    : `确定删除第 ${index + 1} 条规则？生效范围：${scopeText(rule)}。`
+  if (!(await confirmDialog(message)) || saving.value) return
   saving.value = true
   try {
-    await httpDel(`/api/routes/${index}`, { version: versions.value[index] })
-    const target = editing.value
-    if (target?.index === index) resetEditor()
-    else if (target && target.index > index) target.stale = true
-    toast('已删除，等待节点同步', 'success')
+    if (detach) {
+      await put(`/api/routes/${index}`, { ...rule, nodes: rule.nodes?.filter(node => node !== sid), version })
+    } else {
+      await httpDel(`/api/routes/${index}`, { version })
+    }
+    if (editing.value?.entry.index === index) resetEditor()
+    toast(detach ? '已从当前节点移除，其他节点规则保留' : '已删除，等待节点同步', 'success')
     await load()
   } catch (e) {
     toast((e as Error).message, 'error')
+    if (e instanceof ApiError && (e.status === 409 || e.status === 404)) await load()
   } finally {
     saving.value = false
   }
@@ -263,6 +343,15 @@ onMounted(load)
 .rule-list {
   margin-bottom: 4px;
 }
+
+.scope-note { margin: 0 0 12px; font-size: 12.5px; }
+.scope-note a { color: var(--c-primary); }
+.rule-group { padding: 8px 12px; margin-bottom: 9px; border: 1px solid var(--c-border); border-radius: var(--r-md); }
+.group-head { gap: 8px; }
+.group-head h5 { margin: 0; min-width: 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.group-empty { margin: 8px 0 2px; font-size: 12px; }
+.scope-chip { font-size: 11.5px; margin-left: 5px; overflow-wrap: anywhere; }
+.rule-group .rule-row:last-child { border-bottom: 0; padding-bottom: 0; }
 
 .rule-row {
   display: flex;

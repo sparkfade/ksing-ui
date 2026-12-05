@@ -167,7 +167,10 @@
     <!-- 用户分流 -->
     <Drawer v-model:visible="routeVisible" :title="`用户分流 · ${routeUser?.name ?? ''}`" width="640px">
       <template v-if="routeUser">
-        <h4 class="sec" style="margin-top: 0">专属默认出口</h4>
+        <h4 class="sec">专属规则</h4>
+        <RuleScopePanel v-if="routeVisible" :key="routeUser.name" :user-name="routeUser.name" />
+
+        <h4 class="sec">专属默认出口</h4>
         <div class="row">
           <span class="muted">当前:</span>
           <Badge v-if="userFinal" :color="userFinal === 'reject' ? 'red' : userFinal === 'direct' ? 'dim' : 'cyan'">{{ userFinal }}</Badge>
@@ -178,9 +181,6 @@
           <Button small variant="primary" :loading="ufSaving" @click="saveFinal">保存</Button>
           <Button v-if="userFinal" small variant="danger" :loading="ufSaving" @click="delFinal">删除</Button>
         </div>
-
-        <h4 class="sec">专属规则</h4>
-        <RuleScopePanel v-if="routeVisible" :user-name="routeUser.name" />
       </template>
       <template #footer>
         <Button @click="routeVisible = false">关闭</Button>
