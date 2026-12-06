@@ -3,7 +3,7 @@ import socket
 import ssl
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +16,7 @@ CHAT = "-1001234567890"
 
 
 def stamp(day, hour=0, minute=0, second=0):
-    return datetime(2026, 12, day, hour, minute, second, tzinfo=timezone.utc).timestamp()
+    return datetime(2026, 12, day, hour, minute, second, tzinfo=timezone(timedelta(hours=8))).timestamp()
 
 
 class TelegramReportTests(unittest.TestCase):
@@ -25,8 +25,10 @@ class TelegramReportTests(unittest.TestCase):
         self.addCleanup(data.cleanup)
         self.base = data.name
         self.paths = sbtool.paths(self.base)
-        sbtool.save_servers(self.base, {"standard": {}, "premium": {"traffic_multiplier_pct": 200},
-                                       "discount": {"traffic_multiplier_pct": 33}})
+        sbtool.save_servers(self.base, {"standard": {"name": "Standard"}, "premium": {
+            "name": "Dual Stack", "traffic_multiplier_pct": 200, "ip_mode": "dual",
+            "reported_ipv4": "192.0.2.10", "reported_ipv6": "2001:db8::10",
+        }, "discount": {"name": "Discount", "traffic_multiplier_pct": 33}})
 
     def configure(self, at, **edits):
         raw = sbtool.load_json_strict(self.paths["settings"], {})
@@ -41,7 +43,7 @@ class TelegramReportTests(unittest.TestCase):
     def report(self, node, stats, at, report_id="", epoch=""):
         return sbtool.add_traffic(self.base, node, stats, report_id, now=at, traffic_epoch=epoch)
 
-    def test_top_eight_are_ranked_only_on_charged_bytes_and_anonymized(self):
+    def test_user_rank_uses_charged_bytes_and_shows_actual_anonymized(self):
         self.report("standard", {"LegacyLarge": [0, 999999]}, stamp(4, 1))
         self.assertNotIn("telegram_daily", sbtool.load_traffic(self.base))
 
@@ -65,61 +67,69 @@ class TelegramReportTests(unittest.TestCase):
             send.assert_called_once()
         bot, chat, text = send.call_args.args
         self.assertEqual((bot, chat), (TOKEN, CHAT))
-        self.assertIn("2026-12-04 09:00+00:00 → 2026-12-05 09:00+00:00", text)
+        self.assertTrue(text.startswith("📊 每日流量报告\n日期：2026-12-04（UTC+8）\n"
+                                        "总流量（实际）：2.02 KiB\n上行（实际）：263 B\n下行（实际）：1.77 KiB"))
         self.assertIn("部分数据", text)
-        self.assertEqual([line for line in text.splitlines() if "｜" in line], [
-            "1. A｜230 B", "2. B｜221 B", "3. A｜220 B", "4. D｜219 B", "5. G｜218 B",
-            "6. H｜217 B", "7. J｜216 B", "8. *｜215 B",
+        self.assertEqual([line for line in text.splitlines() if "｜计费" in line], [
+            "1. A｜计费 230 B · 实际 120 B", "2. B｜计费 221 B · 实际 221 B",
+            "3. A｜计费 220 B · 实际 220 B", "4. D｜计费 219 B · 实际 219 B",
+            "5. G｜计费 218 B · 实际 218 B", "6. H｜计费 217 B · 实际 217 B",
+            "7. J｜计费 216 B · 实际 216 B", "8. *｜计费 215 B · 实际 215 B",
         ])
         for name in ("AlicePrivate", "LegacyLarge", "TodayOnly", TOKEN, CHAT, "原始流量"):
             self.assertNotIn(name, text)
         self.assertEqual(tg.read_state(self.base)["status"], "sent")
         self.assertEqual(Path(self.base, tg.STATE_FILE).stat().st_mode & 0o777, 0o600)
 
-    def test_previous_24h_uses_half_open_bounds_in_configured_timezone(self):
-        self.configure(stamp(3, 16), enabled=True, chat_id=CHAT, admin_id="123456", bot_token=TOKEN, timezone="Asia/Shanghai")
-        self.report("standard", {"Old": [999, 0]}, stamp(4, 0, 59, 59))
-        self.report("standard", {"Start": [10, 0]}, stamp(4, 1))  # inclusive start
-        self.report("discount", {"Alpha": [1, 0]}, stamp(5, 0, 59, 57))  # < 1 billed byte
-        self.report("discount", {"Alpha": [3, 0]}, stamp(5, 0, 59, 59))
-        self.report("premium", {"Bravo": [0, 1024]}, stamp(5, 1))  # exclusive end
-        self.assertEqual(sbtool.load_traffic(self.base)["telegram_daily"]["windows"], {
-            "2026-12-04": {"legacy:Old:0": {"initial": "O", "billed": 999}},
-            "2026-12-05": {"legacy:Alpha:0": {"initial": "A", "billed": 1},
-                           "legacy:Start:0": {"initial": "S", "billed": 10}},
-            "2026-12-06": {"legacy:Bravo:0": {"initial": "B", "billed": 2048}},
-        })
-        with patch.object(tg, "send_message") as send:
-            tg.publish_due(self.base, stamp(5, 0, 59))
-            send.assert_not_called()
-            tg.publish_due(self.base, stamp(5, 3))  # the panel missed the scheduled time
-        text = send.call_args.args[2]
-        self.assertIn("2026-12-04 09:00+08:00 → 2026-12-05 09:00+08:00", text)
-        self.assertIn("A｜1 B", text)
-        self.assertIn("S｜10 B", text)
+    def test_midnight_and_one_am_report_the_same_previous_utc8_day(self):
+        since = stamp(4, 20)
+        self.enable(since)  # 节点告警时区使用 UTC，但日报固定东八区
+        self.report("standard", {"Old": [999, 0]}, stamp(4, 23, 59, 59))
+        self.report("standard", {"Start": [10, 0]}, stamp(5))  # inclusive start
+        self.report("discount", {"Alpha": [1, 0]}, stamp(5, 23, 59, 57))  # < 1 billed byte
+        self.report("discount", {"Alpha": [3, 0]}, stamp(5, 23, 59, 59))
+        self.report("premium", {"Bravo": [0, 1024]}, stamp(6))  # exclusive end
+        texts = []
+        for hour in (0, 1):
+            self.assertEqual(self.configure(stamp(6), send_time=f"{hour:02d}:00")["tracking_since"], since)
+            with patch.object(tg, "send_message") as send:
+                if hour:
+                    tg.publish_due(self.base, stamp(6, hour) - 1)
+                    send.assert_not_called()
+                tg.publish_due(self.base, stamp(6, hour))
+                send.assert_called_once()
+                texts.append(send.call_args.args[2])
+            self.assertEqual(tg.read_state(self.base)["report_date"], "2026-12-05")
+            Path(self.base, tg.STATE_FILE).unlink()
+        text = texts[0]
+        self.assertEqual(texts, [text, text])
+        self.assertIn("日期：2026-12-05（UTC+8）", text)
+        self.assertIn("A｜计费 1 B · 实际 4 B", text)
+        self.assertIn("S｜计费 10 B · 实际 10 B", text)
         self.assertNotIn("部分数据", text)
         self.assertNotIn("B｜", text)
         self.assertNotIn("O｜", text)
-        self.report("standard", {"Charlie": [1, 0]}, stamp(6, 16))
-        self.assertEqual(set(sbtool.load_traffic(self.base)["telegram_daily"]["windows"]), {"2026-12-06", "2026-12-07"})
+        self.report("standard", {"Charlie": [1, 0]}, stamp(7, 16))
+        self.assertEqual(set(sbtool.load_traffic(self.base)["telegram_daily"]["calendar"]), {"2026-12-06", "2026-12-07"})
 
-    def test_timezone_change_and_reenable_start_fresh(self):
-        self.enable(stamp(4))
+    def test_only_reenabling_restarts_tracking(self):
+        since = stamp(4)
+        self.enable(since)
         self.report("standard", {"Alpha": [6000, 0]}, stamp(4, 1))
-        self.configure(stamp(4, 8), timezone="Asia/Shanghai")
+        changed = self.configure(stamp(4, 8), timezone="Asia/Shanghai", user_rank_limit=3, node_rank_limit=5)
+        self.assertEqual(changed["tracking_since"], since)
+        self.configure(stamp(4, 9), enabled=False)
+        self.report("standard", {"Bravo": [70, 0]}, stamp(4, 10))
+        self.assertEqual(sbtool.load_traffic(self.base)["telegram_daily"]["since"], since)
+        self.configure(stamp(4, 11), enabled=True)
+        self.report("standard", {"Charlie": [80, 0]}, stamp(4, 12))
         with patch.object(tg, "send_message") as send:
-            tg.publish_due(self.base, stamp(4, 9))  # the window ended before the setting change
-            send.assert_not_called()
-            tg.publish_due(self.base, stamp(5, 1))  # partial, excludes old timezone bucket
-            self.assertIn("部分数据", send.call_args.args[2])
-            self.assertIn("该窗口内无计费流量", send.call_args.args[2])
-        self.configure(stamp(5, 2), enabled=False)
-        self.report("standard", {"Bravo": [70, 0]}, stamp(5, 3))
-        self.assertEqual(sbtool.load_traffic(self.base)["telegram_daily"]["timezone"], "UTC")
-        self.configure(stamp(5, 4), enabled=True)
-        self.report("standard", {"Charlie": [80, 0]}, stamp(5, 5))
-        windows = sbtool.load_traffic(self.base)["telegram_daily"]["windows"]
-        self.assertEqual(windows, {"2026-12-06": {"legacy:Charlie:0": {"initial": "C", "billed": 80}}})
+            tg.publish_due(self.base, stamp(5, 9))
+        text = send.call_args.args[2]
+        self.assertIn("部分数据", text)
+        self.assertIn("C｜计费 80 B · 实际 80 B", text)
+        self.assertNotIn("A｜", text)
+        self.assertNotIn("B｜", text)
 
     def test_global_reset_removes_daily_totals_and_rejects_old_epoch(self):
         self.enable(stamp(4))
@@ -136,7 +146,7 @@ class TelegramReportTests(unittest.TestCase):
             tg.publish_due(self.base, stamp(5, 9))
         msg = send.call_args.args[2]
         self.assertIn("部分数据", msg)
-        self.assertIn("C｜60 B", msg)
+        self.assertIn("C｜计费 60 B · 实际 30 B", msg)
         self.assertNotIn("A｜", msg)
 
     def test_confirmed_rejection_retries_but_uncertain_delivery_does_not(self):
@@ -169,71 +179,56 @@ class TelegramReportTests(unittest.TestCase):
                 tg.publish_due(self.base, stamp(5, 10))
                 send.assert_not_called()
 
-    def test_old_natural_day_totals_are_not_guessed_or_overwrite_traffic(self):
+    def test_legacy_report_totals_are_not_guessed_and_ledger_is_preserved(self):
         old_since = stamp(4)
         settings = self.enable(old_since)
-        del settings["window_tracking"]
+        del settings["calendar_tracking"]
+        settings["window_tracking"] = True
         sbtool.save_json(self.paths["settings"], {"telegram_report": settings, "panel_secret": "remain"})
         ledger_path = Path(self.paths["traffic"])
         sbtool.save_json(ledger_path, {
             "users": {"Alpha": {"up": 1234, "down": 0}}, "telegram_daily": {
-                "since": old_since, "timezone": "UTC", "days": {
+                "since": old_since, "timezone": "UTC", "send_time": "09:00", "windows": {
                     "2026-12-04": {"legacy:Alpha:0": {"initial": "A", "billed": 1234}},
                 },
             },
         })
         original = ledger_path.read_bytes()
-        tg.prepare_window_tracking(self.base, now=stamp(5, 8))
-        tg.prepare_window_tracking(self.base, now=stamp(5, 8, 15))  # restart preserves the new coverage
+        tg.prepare_daily_tracking(self.base, now=stamp(4, 8))
+        tg.prepare_daily_tracking(self.base, now=stamp(4, 8, 15))  # restart preserves the new coverage
         self.assertEqual(ledger_path.read_bytes(), original)
         raw = sbtool.get_settings(self.base)
         self.assertEqual(raw["panel_secret"], "remain")
-        self.assertEqual(raw["telegram_report"]["tracking_since"], stamp(5, 8))
+        self.assertEqual(raw["telegram_report"]["tracking_since"], stamp(4, 8))
         self.assertEqual(raw["telegram_report"]["chat_id"], CHAT)
-        self.report("standard", {"Bravo": [20, 0]}, stamp(5, 8, 30))
+        self.report("standard", {"Bravo": [20, 0]}, stamp(4, 8, 30))
         with patch.object(tg, "send_message") as send:
             tg.publish_due(self.base, stamp(5, 9))
         text = send.call_args.args[2]
-        self.assertIn("B｜20 B", text)
+        self.assertIn("B｜计费 20 B · 实际 20 B", text)
         self.assertIn("部分数据", text)
         self.assertNotIn("A｜", text)
         self.assertEqual(sbtool.load_traffic(self.base)["users"]["Alpha"]["up"], 1234)
 
-    def test_changing_send_time_starts_a_new_window_without_reusing_old_buckets(self):
-        self.enable(stamp(4))
-        self.report("standard", {"Alpha": [30, 0]}, stamp(5, 8))
-        self.configure(stamp(5, 8, 30), send_time="10:25")
-        self.report("standard", {"Bravo": [20, 0]}, stamp(5, 8, 45))
+    def test_node_ranking_merges_dual_stack_and_limits_do_not_hide_summary_traffic(self):
+        self.enable(stamp(5))
+        self.configure(stamp(5, 1), user_rank_limit=1, node_rank_limit=2, send_time="01:00")
+        self.report("standard", {"Bravo": [60, 60]}, stamp(5, 12))
+        self.report("premium", {"Alpha": [40, 0]}, stamp(5, 13), "v4")
+        self.report("premium", {"Alpha": [0, 35]}, stamp(5, 14), "v6")
+        self.report("discount", {"Zed": [1, 0]}, stamp(5, 15))  # actual traffic even though billed is zero
         with patch.object(tg, "send_message") as send:
-            tg.publish_due(self.base, stamp(5, 10, 24, 59))
-            send.assert_not_called()
-            tg.publish_due(self.base, stamp(5, 10, 25))
+            tg.publish_due(self.base, stamp(6, 2))  # delayed dispatch
         text = send.call_args.args[2]
-        self.assertIn("2026-12-04 10:25+00:00 → 2026-12-05 10:25+00:00", text)
-        self.assertIn("部分数据", text)
-        self.assertIn("B｜20 B", text)
-        self.assertNotIn("A｜", text)
-
-    def test_dst_shift_uses_exact_24_elapsed_hours(self):
-        def march(day, hour, minute=0):
-            return datetime(2026, 3, day, hour, minute, tzinfo=timezone.utc).timestamp()
-
-        self.configure(march(6, 12), enabled=True, chat_id=CHAT, admin_id="123456",
-                       bot_token=TOKEN, timezone="America/New_York")
-        self.report("standard", {"Before": [5, 0]}, march(7, 12, 59))
-        self.report("standard", {"Overlap": [10, 0]}, march(7, 13))
-        self.report("standard", {"Today": [8, 0]}, march(7, 14))
-        with patch.object(tg, "send_message") as send:
-            tg.publish_due(self.base, march(7, 14))
-            tg.publish_due(self.base, march(8, 13))
-        first, second = (call.args[2] for call in send.call_args_list)
-        self.assertIn("B｜5 B", first)
-        self.assertIn("O｜10 B", first)
-        self.assertNotIn("T｜", first)
-        self.assertIn("2026-03-07 08:00-05:00 → 2026-03-08 09:00-04:00", second)
-        self.assertIn("O｜10 B", second)
-        self.assertIn("T｜8 B", second)
-        self.assertNotIn("B｜", second)
+        self.assertIn("总流量（实际）：196 B\n上行（实际）：101 B\n下行（实际）：95 B", text)
+        self.assertIn("用户流量排名 · 前 1 名", text)
+        self.assertIn("1. A｜计费 150 B · 实际 75 B", text)
+        self.assertNotIn("B｜", text)
+        self.assertIn("节点流量排名 · 前 2 名", text)
+        self.assertIn("1. Standard｜120 B · ↑ 60 B · ↓ 60 B", text)
+        self.assertIn("2. Dual Stack｜75 B · ↑ 40 B · ↓ 35 B", text)
+        self.assertEqual(text.count("Dual Stack"), 1)
+        self.assertNotIn("Discount", text)
 
 
 class TelegramTransportTests(unittest.TestCase):

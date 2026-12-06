@@ -19,9 +19,14 @@
             hint="用于验证私密群和频道" placeholder="正数用户 ID，例如 123456789" />
           <Input v-model="form.chat_id" label="接收 Chat ID" :disabled="busy"
             hint="支持数字 ID、@用户名或 t.me/c/… 帖子链接，不填邀请链接" placeholder="-1001234567890 或 @channel" />
-          <Input v-model="form.timezone" label="时区" :disabled="busy"
-            hint="用于日报统计、发送时间及告警时间" placeholder="Asia/Shanghai" />
-          <Input v-model="form.send_time" label="每日发送时间" type="time" :disabled="busy" />
+          <Input v-model="form.timezone" label="节点告警时区" :disabled="busy"
+            hint="仅用于显示告警时间" placeholder="Asia/Shanghai" />
+          <Input v-model="form.send_time" label="日报发送时间（北京时间）" type="time" :disabled="busy"
+            hint="发送昨天 00:00 至今天 00:00 的流量" />
+          <Input v-model.number="form.user_rank_limit" label="用户榜展示人数" type="number"
+            :min="1" :max="settings.max_rank_limit" :step="1" :disabled="busy" />
+          <Input v-model.number="form.node_rank_limit" label="节点榜展示节点数" type="number"
+            :min="1" :max="settings.max_rank_limit" :step="1" :disabled="busy" />
         </div>
         <p class="muted note">
           群组需添加 Bot 并允许它发言；频道需将 Bot 设为管理员并授予发帖权限。Telegram 管理员不会因此获得面板权限。
@@ -119,10 +124,13 @@ interface Form {
   chat_id: string
   timezone: string
   send_time: string
+  user_rank_limit: number
+  node_rank_limit: number
 }
 interface Settings extends Form {
   bot_token_set: boolean
-  last_attempt?: (Attempt & { date: string }) | null
+  max_rank_limit: number
+  last_attempt?: (Attempt & { report_date?: string }) | null
   last_alert_attempt?: (Attempt & { count: number }) | null
   status_unavailable?: boolean
   alert_status_unavailable?: boolean
@@ -138,7 +146,10 @@ interface Pairing {
   scope: PairScope
   bot_username: string
 }
-const form = reactive<Form>({ enabled: false, alerts_enabled: false, admin_id: '', chat_id: '', timezone: '', send_time: '' })
+const form = reactive<Form>({
+  enabled: false, alerts_enabled: false, admin_id: '', chat_id: '', timezone: '', send_time: '',
+  user_rank_limit: 8, node_rank_limit: 8,
+})
 const settings = ref<Settings>()
 const botToken = ref('')
 const loading = ref(true)
@@ -155,8 +166,8 @@ const statuses = computed(() => {
   const s = settings.value
   return [
     { title: '流量日报', enabled: s?.enabled, unavailable: s?.status_unavailable, attempt: s?.last_attempt,
-      summary: s?.last_attempt ? `${s.last_attempt.date} 日报` : '',
-      hint: '统计设定发送时间之前 24 小时入账的计费流量，取前 8 名。延迟发送不改变截止时间。用户名仅显示首字母（非字母开头用 *），不显示原始流量。' },
+      summary: s?.last_attempt?.report_date ? `${s.last_attempt.report_date} 日报` : '旧版日报',
+      hint: '顶部显示昨天的实际总量和上下行。用户榜按计费量排序并显示实际用量；节点榜按实际流量排序，同节点 IPv4/IPv6 合计。用户名仅显示首字母（非字母用 *）。' },
     { title: '节点告警', enabled: s?.alerts_enabled, unavailable: s?.alert_status_unavailable, attempt: s?.last_alert_attempt,
       summary: s?.last_alert_attempt ? `${s.last_alert_attempt.count} 条状态变化` : '',
       hint: '节点连续 2 分钟无心跳判定离线，恢复心跳后播报上线。核心状态需持续上报至少 30 秒才确认变化。首次观测及主动停用不播报。' },
@@ -165,8 +176,8 @@ const statuses = computed(() => {
 
 function apply(data: Settings) {
   settings.value = data
-  const { enabled, alerts_enabled, admin_id, chat_id, timezone, send_time } = data
-  Object.assign(form, { enabled, alerts_enabled, admin_id: admin_id || '', chat_id, timezone, send_time })
+  const { enabled, alerts_enabled, admin_id, chat_id, timezone, send_time, user_rank_limit, node_rank_limit } = data
+  Object.assign(form, { enabled, alerts_enabled, admin_id, chat_id, timezone, send_time, user_rank_limit, node_rank_limit })
   botToken.value = ''
   pairing.value = undefined
   feedback.value = ''
@@ -199,7 +210,10 @@ async function save() {
   if (busy.value) return
   saving.value = true
   try {
-    apply(await put<Settings>(endpoint, { ...form, bot_token: botToken.value.trim() || undefined }))
+    apply(await put<Settings>(endpoint, {
+      ...form, bot_token: botToken.value.trim() || undefined,
+      user_rank_limit: Number(form.user_rank_limit), node_rank_limit: Number(form.node_rank_limit),
+    }))
     toast('Telegram 配置已保存', 'success')
   } catch (e) {
     toast((e as Error).message, 'error')

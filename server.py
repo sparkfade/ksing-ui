@@ -1858,7 +1858,9 @@ def h_settings_cf_test(ctx):
 
 
 def telegram_view(cfg):
-    out = {key: cfg[key] for key in ("enabled", "alerts_enabled", "admin_id", "chat_id", "timezone", "send_time")}
+    out = {key: cfg[key] for key in ("enabled", "alerts_enabled", "admin_id", "chat_id", "timezone", "send_time",
+                                    "user_rank_limit", "node_rank_limit")}
+    out["max_rank_limit"] = telegram_reports.MAX_RANK_LIMIT
     out["bot_token_set"] = bool(cfg["bot_token"])
     try:
         out["last_attempt"] = telegram_reports.read_state(BASE) or None
@@ -3682,7 +3684,7 @@ def main():
         srv = V6Server((listen, port), Handler)
     else:
         srv = LimitedHTTPServer((listen, port), Handler)
-    telegram_reports.prepare_window_tracking(BASE)
+    telegram_reports.prepare_daily_tracking(BASE)
     threading.Thread(target=_janitor, daemon=True).start()
     threading.Thread(target=telegram_reports.run, args=(BASE,), name="telegram-reports", daemon=True).start()
     threading.Thread(target=telegram_node_alerts.run, args=(BASE,), name="telegram-node-alerts", daemon=True).start()

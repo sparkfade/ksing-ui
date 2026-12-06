@@ -221,14 +221,17 @@ class SettingsHTTPTests(unittest.TestCase):
         chat = "-1001234567890"
         admin_id = "7134567890"
         cfg = {"enabled": True, "bot_token": token, "admin_id": admin_id, "chat_id": chat,
-               "timezone": "UTC", "send_time": "00:10"}
+               "timezone": "UTC", "send_time": "00:10", "user_rank_limit": 3, "node_rank_limit": 12}
         initial = json.loads(self.request("GET", path, token=self.admin)[2])
         self.assertFalse(initial["enabled"])
         self.assertFalse(initial["alerts_enabled"])
+        self.assertEqual((initial["user_rank_limit"], initial["node_rank_limit"]), (8, 8))
         self.assertEqual(self.request("PUT", path, body={"alerts_enabled": True}, token=self.admin)[0], 400)
         for change in ({"chat_id": ""}, {"bot_token": "fake"}, {"timezone": "Not_A_Timezone"},
                        {"send_time": "24:30"}, {"enabled": "false"}, {"alerts_enabled": "false"},
-                       {"admin_id": chat}, {"admin_id": "@fake_admin"}, {"admin_id": ""}):
+                       {"admin_id": chat}, {"admin_id": "@fake_admin"}, {"admin_id": ""},
+                       {"user_rank_limit": 0}, {"node_rank_limit": 21}, {"user_rank_limit": True},
+                       {"node_rank_limit": "8"}, {"node_rank_limit": 1.5}):
             code, _, payload = self.request("PUT", path, body={**cfg, **change}, token=self.admin)
             self.assertEqual(code, 400)
             self.assertNotIn(token, payload)
@@ -239,6 +242,7 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertNotIn(token, payload)
         self.assertTrue(json.loads(payload)["bot_token_set"])
         self.assertEqual(json.loads(payload)["send_time"], "00:10")
+        self.assertEqual((json.loads(payload)["user_rank_limit"], json.loads(payload)["node_rank_limit"]), (3, 12))
         self.assertNotIn(token, self.request("GET", "/api/settings", token=self.admin)[2])
         self.assertNotIn(token, self.request("GET", path, token=self.admin)[2])
         self.assertNotIn(token, self.request("GET", "/agent/config", token=self.NODE_TOKEN)[2])

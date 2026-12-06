@@ -25,7 +25,7 @@ sbtool - sing-box AnyTLS 入站 + Shadowsocks 出站分流 配置生成与规则
 import argparse
 import base64
 import concurrent.futures as cf
-from datetime import datetime, time as wall_time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -47,14 +47,14 @@ import urllib.request
 
 try:
     from zoneinfo import ZoneInfo
-except ImportError:  # Python 3.8: 日报仍可用 UTC，其他时区需 Python 3.9+
+except ImportError:  # Python 3.8 仍可使用内置固定偏移时区
     ZoneInfo = None
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 NODE_HEARTBEAT_TTL = 120
-REPORT_WINDOW_SECONDS = 24 * 60 * 60
+REPORT_TIMEZONE = timezone(timedelta(hours=8))
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1953,46 +1953,27 @@ def report_timezone(name):
     raise ValueError("时区不可用，请填写 IANA 时区（如 Asia/Shanghai 或 UTC）并检查系统 tzdata")
 
 
-def report_cutoff(day, tz, send_time):
-    # DST 重复时取第一次，缺失时按时差向后顺延。
-    return datetime.combine(day, wall_time.fromisoformat(send_time), tz).timestamp()
-
-
-def _telegram_windows(base, t, now):
-    """将计费字节原子累加到包含本次入账时间的 24 小时窗口。"""
+def _telegram_day(base, t, now):
+    """在同一笔账本写入中聚合日报，只用固定 UTC+8 自然日。"""
     try:
         cfg = get_settings(base).get("telegram_report")
-        if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("window_tracking") is not True:
-            return []
+        if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("calendar_tracking") is not True:
+            return None
         since = cfg.get("tracking_since")
         if type(since) not in (int, float) or not 0 < since <= now:
-            return []
-        zone = cfg.get("timezone")
-        tz = report_timezone(zone)
-        send_time = cfg.get("send_time")
-        today = datetime.fromtimestamp(now, tz).date()
-        # 正常情况下只有一个窗口；夏令时切换时，24 小时窗口可能重叠或留空。
-        candidates = []
-        for offset in range(3):
-            day = today + timedelta(days=offset)
-            end = report_cutoff(day, tz, send_time)
-            if end - REPORT_WINDOW_SECONDS <= now < end:
-                candidates.append(day.isoformat())
+            return None
+        today = datetime.fromtimestamp(now, REPORT_TIMEZONE).date()
     except (OSError, RuntimeError, TypeError, ValueError):
-        return []  # 日报配置不会阻断正常入账
+        return None  # 日报配置不会阻断正常入账
     daily = t.get("telegram_daily")
-    if (not isinstance(daily, dict) or not isinstance(daily.get("windows"), dict)
-            or (daily.get("since"), daily.get("timezone"), daily.get("send_time")) != (since, zone, send_time)):
-        daily = t["telegram_daily"] = {"since": since, "timezone": zone, "send_time": send_time, "windows": {}}
-    windows = daily["windows"]
-    earliest, latest = (today - timedelta(days=1)).isoformat(), (today + timedelta(days=2)).isoformat()
-    for old in list(windows):
-        if not earliest <= old <= latest:
-            del windows[old]
-    for date in candidates:
-        if not isinstance(windows.get(date), dict):
-            windows[date] = {}
-    return [windows[date] for date in candidates]
+    if not isinstance(daily, dict) or daily.get("since") != since or not isinstance(daily.get("calendar"), dict):
+        daily = t["telegram_daily"] = {"since": since, "calendar": {}}
+    days = daily["calendar"]
+    earliest = (today - timedelta(days=1)).isoformat()
+    for old in list(days):
+        if old < earliest:
+            del days[old]
+    return days.setdefault(today.isoformat(), {"users": {}, "servers": {}})
 
 
 def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
@@ -2011,12 +1992,14 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
             if report_id and sv.get("last_report_id") == report_id:
                 return False
             # 以本次报告入账时中控保存的节点倍率为准，agent 只上报原始增量。
-            pct = load_servers(base)[sid]["traffic_multiplier_pct"] if stats else 100
+            node = load_servers(base)[sid] if stats else {}
+            pct = node.get("traffic_multiplier_pct", 100)
             # 月重置先滚动 offset, 再累加本笔; 否则边界后的第一笔会被新 offset 吃掉。
             now = time.time() if now is None else now
             users = load_users(base)
             changed = _roll_traffic_periods(t, users, now)
-            daily_windows = _telegram_windows(base, t, now) if stats else []
+            daily = _telegram_day(base, t, now) if stats else None
+            report_up = report_down = 0
             for name, pair in stats.items():
                 try:
                     up, down = int(pair[0]), int(pair[1])
@@ -2046,17 +2029,24 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
                 billed["down"] += billed_down
                 billed["tracked_up"] += up
                 billed["tracked_down"] += down
-                if daily_windows and (billed_up or billed_down):
+                if daily is not None and (up or down or billed_up or billed_down):
                     user = users.get(name, {})
                     key = user.get("access_log_id") or "legacy:%s:%s" % (name, user.get("created_at") or 0)
-                    for window in daily_windows:
-                        row = window.get(key)
-                        if not isinstance(row, dict) or type(row.get("billed")) is not int:
-                            initial = name[:1]
-                            row = window[key] = {"initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*",
-                                                 "billed": 0}
-                        row["billed"] += billed_up + billed_down
+                    initial = name[:1]
+                    row = daily["users"].setdefault(key, {
+                        "initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*", "actual": 0, "billed": 0,
+                    })
+                    row["actual"] += up + down
+                    row["billed"] += billed_up + billed_down
+                    report_up += up
+                    report_down += down
                 changed = True
+            if daily is not None and (report_up or report_down):
+                # 双栈入口使用同一个节点 ID，按节点合并，不按地址或名称分组。
+                row = daily["servers"].setdefault(sid, {"up": 0, "down": 0})
+                row["name"] = node.get("name") or sid
+                row["up"] += report_up
+                row["down"] += report_down
             if report_id:
                 sv["last_report_id"] = report_id
                 changed = True
