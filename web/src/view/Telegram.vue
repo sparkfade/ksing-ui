@@ -167,7 +167,7 @@ const statuses = computed(() => {
   return [
     { title: '流量日报', enabled: s?.enabled, unavailable: s?.status_unavailable, attempt: s?.last_attempt,
       summary: s?.last_attempt?.report_date ? `${s.last_attempt.report_date} 日报` : '旧版日报',
-      hint: '顶部显示昨天的实际总量和上下行。用户榜按计费量排序并显示实际用量；节点榜按实际流量排序，同节点 IPv4/IPv6 合计。用户名仅显示首字母（非字母用 *）。' },
+      hint: '日报和两个榜单均使用实际流量；同节点 IPv4/IPv6 合计。用户名显示为首字符加 **（如 k**）。底部显示截至报告日的最近 30 天总流量。' },
     { title: '节点告警', enabled: s?.alerts_enabled, unavailable: s?.alert_status_unavailable, attempt: s?.last_alert_attempt,
       summary: s?.last_alert_attempt ? `${s.last_alert_attempt.count} 条状态变化` : '',
       hint: '节点连续 2 分钟无心跳判定离线，恢复心跳后播报上线。核心状态需持续上报至少 30 秒才确认变化。首次观测及主动停用不播报。' },

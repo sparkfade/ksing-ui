@@ -22,6 +22,7 @@ STATE_FILE = "telegram-report.json"
 RETRY_SECONDS = 300
 # 限制节点名与榜单长度，确保完整日报能在一条 Telegram 消息内发出。
 MAX_RANK_LIMIT = 20
+MEDALS = ("🥇", "🥈", "🥉")
 TEST_MESSAGE = "KSING-UI Telegram 测试消息：Bot 可以向此聊天发送消息。未发送任何用户流量数据。"
 
 
@@ -248,38 +249,42 @@ def _format_bytes(size):
         unit += 1
     if not unit:
         return f"{size} B"
-    return f"{size / (1024 ** unit):.2f} {('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB')[unit]}"
+    amount = f"{size / (1024 ** unit):.1f}".rstrip("0").rstrip(".")
+    return f"{amount} {('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB')[unit]}"
 
 
-def format_report(day, traffic, settings, partial=False):
+def _rank_label(rank):
+    return MEDALS[rank - 1] if rank <= len(MEDALS) else f"{rank}."
+
+
+def format_report(day, traffic, settings, recent_total, *, partial=False, recent_partial=False):
     users = traffic.get("users", {})
     nodes = traffic.get("servers", {})
     up = sum(row["up"] for row in nodes.values())
     down = sum(row["down"] for row in nodes.values())
-    lines = ["📊 每日流量报告", f"日期：{day}（UTC+8）",
-             f"总流量（实际）：{_format_bytes(up + down)}",
-             f"上行（实际）：{_format_bytes(up)}", f"下行（实际）：{_format_bytes(down)}"]
-    if partial:
-        lines.append("部分数据：仅包含开始采集或最近一次全局清零后的入账。")
+    day_note = "（部分数据）" if partial else ""
+    history_note = "（部分数据）" if recent_partial else ""
+    lines = [f"📅 每日流量报告 · {day}{day_note}", f"总流量：{_format_bytes(up + down)}",
+             f"上传：{_format_bytes(up)} · 下载：{_format_bytes(down)}"]
 
     user_limit = settings["user_rank_limit"]
-    lines.extend(["", f"用户流量排名 · 前 {user_limit} 名（按计费流量）"])
-    ranked_users = sorted(users.values(), key=lambda row: (-row["billed"], row["initial"]))[:user_limit]
+    lines.extend(["", f"👤 用户流量 Top {user_limit}"])
+    ranked_users = sorted(users.values(), key=lambda row: (-row["actual"], row["initial"]))[:user_limit]
     for rank, row in enumerate(ranked_users, 1):
-        initial = row["initial"] if re.fullmatch(r"[A-Za-z]", row["initial"]) else "*"
-        lines.append(f"{rank}. {initial}｜计费 {_format_bytes(row['billed'])} · 实际 {_format_bytes(row['actual'])}")
+        initial = row["initial"] if re.fullmatch(r"[A-Za-z0-9_-]", row["initial"]) else "*"
+        lines.append(f"{_rank_label(rank)} {initial}** — {_format_bytes(row['actual'])}")
     if not ranked_users:
         lines.append("无用户流量。")
 
     node_limit = settings["node_rank_limit"]
-    lines.extend(["", f"节点流量排名 · 前 {node_limit} 名（按实际流量，IPv4/IPv6 合计）"])
+    lines.extend(["", f"🖥 节点流量 Top {node_limit}"])
     ranked_nodes = sorted(nodes.items(), key=lambda item: (-(item[1]["up"] + item[1]["down"]), item[0]))[:node_limit]
     for rank, (sid, row) in enumerate(ranked_nodes, 1):
         name = "".join(c if c.isprintable() else " " for c in str(row.get("name") or "")[:32]).strip() or sid
-        lines.append(f"{rank}. {name}｜{_format_bytes(row['up'] + row['down'])} · ↑ {_format_bytes(row['up'])} · ↓ {_format_bytes(row['down'])}")
+        lines.append(f"{_rank_label(rank)} {name} — {_format_bytes(row['up'] + row['down'])}")
     if not ranked_nodes:
         lines.append("无节点流量。")
-    lines.append("\n按北京时间 00:00 至次日 00:00 入账的流量统计。")
+    lines.extend(["", f"📊 最近 {sbtool.REPORT_TOTAL_DAYS} 天总流量：{_format_bytes(recent_total)}{history_note}"])
     return "\n".join(lines)
 
 
@@ -317,8 +322,15 @@ def publish_due(base, now=None):
         if coverage >= end:  # 窗口结束后才启用、升级或清零，不发送空历史日报
             return
         daily = ledger.get("telegram_daily", {})
-        traffic = daily.get("calendar", {}).get(report_date, {}) if daily.get("since") == settings["tracking_since"] else {}
-        text = format_report(report_date, traffic, settings, partial=coverage > start)
+        if daily.get("since") != settings["tracking_since"]:
+            daily = {}
+        traffic = daily.get("calendar", {}).get(report_date, {})
+        totals, totals_from = sbtool.telegram_daily_totals(daily)
+        history_start = midnight - timedelta(days=sbtool.REPORT_TOTAL_DAYS)
+        first_date = history_start.date().isoformat()
+        recent_total = sum(row["actual"] for day, row in totals.items() if first_date <= day <= report_date)
+        text = format_report(report_date, traffic, settings, recent_total, partial=coverage > start,
+                             recent_partial=coverage > history_start.timestamp() or totals_from > first_date)
         if config(sbtool.get_settings(base)) != settings:
             return
         state = {"date": due_date, "report_date": report_date, "window_end": end, "at": now, "status": "sending"}

@@ -52,9 +52,10 @@ except ImportError:  # Python 3.8 仍可使用内置固定偏移时区
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 NODE_HEARTBEAT_TTL = 120
 REPORT_TIMEZONE = timezone(timedelta(hours=8))
+REPORT_TOTAL_DAYS = 30
 
 # AnyTLS 默认 padding scheme；可在面板设置中覆盖
 PADDING_SCHEME = [
@@ -1953,27 +1954,41 @@ def report_timezone(name):
     raise ValueError("时区不可用，请填写 IANA 时区（如 Asia/Shanghai 或 UTC）并检查系统 tzdata")
 
 
+def telegram_daily_totals(daily):
+    """兼容旧版日报尚存的实际流量；不能假定已过期的明细是零。"""
+    totals = daily.get("totals")
+    if isinstance(totals, dict):
+        return totals, daily.get("totals_from", "")
+    days = daily.get("calendar", {})
+    return {day: {"actual": sum(row["up"] + row["down"] for row in entry["servers"].values())}
+            for day, entry in days.items()}, min(days, default="")
+
+
 def _telegram_day(base, t, now):
     """在同一笔账本写入中聚合日报，只用固定 UTC+8 自然日。"""
     try:
         cfg = get_settings(base).get("telegram_report")
         if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("calendar_tracking") is not True:
-            return None
+            return None, None
         since = cfg.get("tracking_since")
         if type(since) not in (int, float) or not 0 < since <= now:
-            return None
+            return None, None
         today = datetime.fromtimestamp(now, REPORT_TIMEZONE).date()
     except (OSError, RuntimeError, TypeError, ValueError):
-        return None  # 日报配置不会阻断正常入账
+        return None, None  # 日报配置不会阻断正常入账
     daily = t.get("telegram_daily")
     if not isinstance(daily, dict) or daily.get("since") != since or not isinstance(daily.get("calendar"), dict):
-        daily = t["telegram_daily"] = {"since": since, "calendar": {}}
+        daily = t["telegram_daily"] = {"since": since, "calendar": {}, "totals": {}}
+    totals, totals_from = telegram_daily_totals(daily)
+    daily.update(totals=totals, totals_from=totals_from)
     days = daily["calendar"]
-    earliest = (today - timedelta(days=1)).isoformat()
-    for old in list(days):
-        if old < earliest:
-            del days[old]
-    return days.setdefault(today.isoformat(), {"users": {}, "servers": {}})
+    for entries, age in ((days, 1), (totals, REPORT_TOTAL_DAYS)):
+        earliest = (today - timedelta(days=age)).isoformat()
+        for old in list(entries):
+            if old < earliest:
+                del entries[old]
+    day = today.isoformat()
+    return days.setdefault(day, {"users": {}, "servers": {}}), totals.setdefault(day, {"actual": 0})
 
 
 def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
@@ -1998,7 +2013,7 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
             now = time.time() if now is None else now
             users = load_users(base)
             changed = _roll_traffic_periods(t, users, now)
-            daily = _telegram_day(base, t, now) if stats else None
+            daily, daily_total = _telegram_day(base, t, now) if stats else (None, None)
             report_up = report_down = 0
             for name, pair in stats.items():
                 try:
@@ -2034,7 +2049,7 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
                     key = user.get("access_log_id") or "legacy:%s:%s" % (name, user.get("created_at") or 0)
                     initial = name[:1]
                     row = daily["users"].setdefault(key, {
-                        "initial": initial if re.fullmatch(r"[A-Za-z]", initial) else "*", "actual": 0, "billed": 0,
+                        "initial": initial if re.fullmatch(r"[A-Za-z0-9_-]", initial) else "*", "actual": 0, "billed": 0,
                     })
                     row["actual"] += up + down
                     row["billed"] += billed_up + billed_down
@@ -2047,6 +2062,7 @@ def add_traffic(base, sid, stats, report_id="", now=None, traffic_epoch=""):
                 row["name"] = node.get("name") or sid
                 row["up"] += report_up
                 row["down"] += report_down
+                daily_total["actual"] += report_up + report_down
             if report_id:
                 sv["last_report_id"] = report_id
                 changed = True

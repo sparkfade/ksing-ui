@@ -43,7 +43,7 @@ class TelegramReportTests(unittest.TestCase):
     def report(self, node, stats, at, report_id="", epoch=""):
         return sbtool.add_traffic(self.base, node, stats, report_id, now=at, traffic_epoch=epoch)
 
-    def test_user_rank_uses_charged_bytes_and_shows_actual_anonymized(self):
+    def test_users_rank_by_actual_bytes_and_display_literal_masks(self):
         self.report("standard", {"LegacyLarge": [0, 999999]}, stamp(4, 1))
         self.assertNotIn("telegram_daily", sbtool.load_traffic(self.base))
 
@@ -67,14 +67,12 @@ class TelegramReportTests(unittest.TestCase):
             send.assert_called_once()
         bot, chat, text = send.call_args.args
         self.assertEqual((bot, chat), (TOKEN, CHAT))
-        self.assertTrue(text.startswith("📊 每日流量报告\n日期：2026-12-04（UTC+8）\n"
-                                        "总流量（实际）：2.02 KiB\n上行（实际）：263 B\n下行（实际）：1.77 KiB"))
-        self.assertIn("部分数据", text)
-        self.assertEqual([line for line in text.splitlines() if "｜计费" in line], [
-            "1. A｜计费 230 B · 实际 120 B", "2. B｜计费 221 B · 实际 221 B",
-            "3. A｜计费 220 B · 实际 220 B", "4. D｜计费 219 B · 实际 219 B",
-            "5. G｜计费 218 B · 实际 218 B", "6. H｜计费 217 B · 实际 217 B",
-            "7. J｜计费 216 B · 实际 216 B", "8. *｜计费 215 B · 实际 215 B",
+        self.assertTrue(text.startswith("📅 每日流量报告 · 2026-12-04（部分数据）\n"
+                                        "总流量：2 KiB\n上传：263 B · 下载：1.8 KiB"))
+        self.assertEqual(text.split("\n\n")[1].splitlines(), [
+            "👤 用户流量 Top 8", "🥇 B** — 221 B", "🥈 A** — 220 B", "🥉 D** — 219 B",
+            "4. G** — 218 B", "5. H** — 217 B", "6. J** — 216 B",
+            "7. _** — 215 B", "8. K** — 214 B",
         ])
         for name in ("AlicePrivate", "LegacyLarge", "TodayOnly", TOKEN, CHAT, "原始流量"):
             self.assertNotIn(name, text)
@@ -103,12 +101,11 @@ class TelegramReportTests(unittest.TestCase):
             Path(self.base, tg.STATE_FILE).unlink()
         text = texts[0]
         self.assertEqual(texts, [text, text])
-        self.assertIn("日期：2026-12-05（UTC+8）", text)
-        self.assertIn("A｜计费 1 B · 实际 4 B", text)
-        self.assertIn("S｜计费 10 B · 实际 10 B", text)
-        self.assertNotIn("部分数据", text)
-        self.assertNotIn("B｜", text)
-        self.assertNotIn("O｜", text)
+        self.assertEqual(text.splitlines()[0], "📅 每日流量报告 · 2026-12-05")
+        self.assertIn("A** — 4 B", text)
+        self.assertIn("S** — 10 B", text)
+        self.assertNotIn("B**", text)
+        self.assertNotIn("O**", text)
         self.report("standard", {"Charlie": [1, 0]}, stamp(7, 16))
         self.assertEqual(set(sbtool.load_traffic(self.base)["telegram_daily"]["calendar"]), {"2026-12-06", "2026-12-07"})
 
@@ -127,9 +124,9 @@ class TelegramReportTests(unittest.TestCase):
             tg.publish_due(self.base, stamp(5, 9))
         text = send.call_args.args[2]
         self.assertIn("部分数据", text)
-        self.assertIn("C｜计费 80 B · 实际 80 B", text)
-        self.assertNotIn("A｜", text)
-        self.assertNotIn("B｜", text)
+        self.assertIn("C** — 80 B", text)
+        self.assertNotIn("A**", text)
+        self.assertNotIn("B**", text)
 
     def test_global_reset_removes_daily_totals_and_rejects_old_epoch(self):
         self.enable(stamp(4))
@@ -146,8 +143,9 @@ class TelegramReportTests(unittest.TestCase):
             tg.publish_due(self.base, stamp(5, 9))
         msg = send.call_args.args[2]
         self.assertIn("部分数据", msg)
-        self.assertIn("C｜计费 60 B · 实际 30 B", msg)
-        self.assertNotIn("A｜", msg)
+        self.assertIn("C** — 30 B", msg)
+        self.assertIn("📊 最近 30 天总流量：30 B（部分数据）", msg)
+        self.assertNotIn("A**", msg)
 
     def test_confirmed_rejection_retries_but_uncertain_delivery_does_not(self):
         self.enable(stamp(4))
@@ -205,9 +203,9 @@ class TelegramReportTests(unittest.TestCase):
         with patch.object(tg, "send_message") as send:
             tg.publish_due(self.base, stamp(5, 9))
         text = send.call_args.args[2]
-        self.assertIn("B｜计费 20 B · 实际 20 B", text)
+        self.assertIn("B** — 20 B", text)
         self.assertIn("部分数据", text)
-        self.assertNotIn("A｜", text)
+        self.assertNotIn("A**", text)
         self.assertEqual(sbtool.load_traffic(self.base)["users"]["Alpha"]["up"], 1234)
 
     def test_node_ranking_merges_dual_stack_and_limits_do_not_hide_summary_traffic(self):
@@ -220,15 +218,67 @@ class TelegramReportTests(unittest.TestCase):
         with patch.object(tg, "send_message") as send:
             tg.publish_due(self.base, stamp(6, 2))  # delayed dispatch
         text = send.call_args.args[2]
-        self.assertIn("总流量（实际）：196 B\n上行（实际）：101 B\n下行（实际）：95 B", text)
-        self.assertIn("用户流量排名 · 前 1 名", text)
-        self.assertIn("1. A｜计费 150 B · 实际 75 B", text)
-        self.assertNotIn("B｜", text)
-        self.assertIn("节点流量排名 · 前 2 名", text)
-        self.assertIn("1. Standard｜120 B · ↑ 60 B · ↓ 60 B", text)
-        self.assertIn("2. Dual Stack｜75 B · ↑ 40 B · ↓ 35 B", text)
+        self.assertIn("总流量：196 B\n上传：101 B · 下载：95 B", text)
+        self.assertIn("👤 用户流量 Top 1\n🥇 B** — 120 B", text)
+        self.assertNotIn("A**", text)
+        self.assertIn("🖥 节点流量 Top 2\n🥇 Standard — 120 B\n🥈 Dual Stack — 75 B", text)
         self.assertEqual(text.count("Dual Stack"), 1)
         self.assertNotIn("Discount", text)
+
+    def test_thirty_day_total_survives_detailed_pruning_and_excludes_send_day(self):
+        before, oldest = stamp(6) - 30 * 86400, stamp(6) - 29 * 86400
+        self.enable(before)
+        self.report("standard", {"Old": [1000, 0]}, before)
+        self.report("premium", {"Alpha": [40, 2]}, oldest, "oldest")
+        self.assertFalse(self.report("premium", {"Alpha": [40, 2]}, oldest + 1, "oldest"))
+        self.report("standard", {"Bravo": [11, 22]}, stamp(6, 20))
+        self.report("standard", {"Today": [2000, 1000]}, stamp(7))
+        daily = sbtool.load_traffic(self.base)["telegram_daily"]
+        self.assertEqual(set(daily["calendar"]), {"2026-12-06", "2026-12-07"})
+        self.assertEqual(daily["totals"], {"2026-11-07": {"actual": 42}, "2026-12-06": {"actual": 33},
+                                          "2026-12-07": {"actual": 3000}})
+        with patch.object(tg, "send_message") as send:
+            tg.publish_due(self.base, stamp(7, 9))
+        self.assertEqual(send.call_args.args[2].splitlines()[-1], "📊 最近 30 天总流量：75 B")
+
+    def test_upgrade_reuses_old_actual_details_before_and_after_first_new_report(self):
+        self.enable(stamp(4))
+        self.report("standard", {"Alpha": [10, 0]}, stamp(4, 12))
+        self.report("premium", {"Bravo": [0, 20]}, stamp(5, 12))
+        ledger = sbtool.load_traffic(self.base)
+        daily = ledger["telegram_daily"]
+        del daily["totals"], daily["totals_from"]
+        sbtool.save_json(self.paths["traffic"], ledger)
+        with patch.object(tg, "send_message") as send:
+            tg.publish_due(self.base, stamp(6, 9))
+            self.assertEqual(send.call_args.args[2].splitlines()[-1], "📊 最近 30 天总流量：30 B（部分数据）")
+            self.report("standard", {"Charlie": [7, 0]}, stamp(6, 20))
+            tg.publish_due(self.base, stamp(7, 9))
+            self.assertEqual(send.call_args.args[2].splitlines()[-1], "📊 最近 30 天总流量：37 B（部分数据）")
+        self.assertEqual(sbtool.load_traffic(self.base)["telegram_daily"]["totals_from"], "2026-12-04")
+
+    def test_report_matches_requested_layout_and_units(self):
+        gib = 1 << 30
+        users = {name: {"initial": name[0], "actual": int(amount * gib)}
+                 for name, amount in (("kano", 19), ("LDY", 15), ("wanda", 15), ("kexi", 9.8), ("palve", 7.3))}
+        servers = {
+            f"node{i}": {"name": name, "up": up * gib, "down": (total - up) * gib}
+            for i, (name, total, up) in enumerate([
+                ("[anytls]HK|DMIT|2", 19, 13), ("[anytls]HK|Wawo", 17, 12), ("[anytls]JP|Neburst", 16, 0),
+                ("[anytls]US|Akile", 14, 0), ("[anytls]US|DMIT|CMINI2", 13, 0),
+                ("other1", 11, 0), ("other2", 11, 0), ("other3", 10, 0), ("other4", 10, 0),
+            ])
+        }
+        text = tg.format_report("2026-12-06", {"users": users, "servers": servers},
+                                {"user_rank_limit": 5, "node_rank_limit": 5}, int(8.2 * (1 << 40)))
+        self.assertEqual(text, "\n".join([
+            "📅 每日流量报告 · 2026-12-06", "总流量：121 GiB", "上传：25 GiB · 下载：96 GiB", "",
+            "👤 用户流量 Top 5", "🥇 k** — 19 GiB", "🥈 L** — 15 GiB", "🥉 w** — 15 GiB",
+            "4. k** — 9.8 GiB", "5. p** — 7.3 GiB", "",
+            "🖥 节点流量 Top 5", "🥇 [anytls]HK|DMIT|2 — 19 GiB", "🥈 [anytls]HK|Wawo — 17 GiB",
+            "🥉 [anytls]JP|Neburst — 16 GiB", "4. [anytls]US|Akile — 14 GiB",
+            "5. [anytls]US|DMIT|CMINI2 — 13 GiB", "", "📊 最近 30 天总流量：8.2 TiB",
+        ]))
 
 
 class TelegramTransportTests(unittest.TestCase):
@@ -237,13 +287,13 @@ class TelegramTransportTests(unittest.TestCase):
         conn = connect.return_value
         resp = conn.getresponse.return_value.__enter__.return_value
         resp.status, resp.read.return_value = 200, b'{"ok":true}'
-        tg.send_message(TOKEN, CHAT, "测试")
+        tg.send_message(TOKEN, CHAT, "🥇 k** — 19 GiB\n🥈 L** — 15 GiB")
         connect.assert_called_once_with("api.telegram.org", timeout=8)
         conn.connect.assert_called_once()
         args, request = conn.request.call_args
         self.assertEqual(args, ("POST", "/bot" + TOKEN + "/sendMessage"))
         self.assertEqual(json.loads(request["body"]), {
-            "chat_id": int(CHAT), "text": "测试", "link_preview_options": {"is_disabled": True},
+            "chat_id": int(CHAT), "text": "🥇 k** — 19 GiB\n🥈 L** — 15 GiB", "link_preview_options": {"is_disabled": True},
         })
         conn.close.assert_called_once()
 
