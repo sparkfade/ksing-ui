@@ -5,7 +5,7 @@
       <div class="spacer"></div>
       <Button variant="primary" @click="openAdd">添加用户</Button>
     </div>
-    <p class="page-sub">点击用户查看各节点实时速率和客户端 IP。速率按实际流量统计，页面每 5 秒刷新。<span v-if="statusStale">刷新失败，暂不显示速率。</span></p>
+    <p class="page-sub">点击用户展开用量与连接，可查看各节点当前目标和按客户端 IP 统计的实际速率。<span v-if="statusStale">刷新失败，暂不显示速率。</span></p>
 
     <div class="card">
       <div class="toolbar user-filters">

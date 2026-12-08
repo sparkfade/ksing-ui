@@ -182,6 +182,106 @@ class ConfigApplyTests(unittest.TestCase):
         self.assertNotIn("user_rates", self.get.call_args.args[2])  # 没有同一代际的两次样本
         self.assertEqual(self.agent._sample_user_rates((155, "new-core", {"alice": [400, 500]}), ["alice"]), {})
 
+    def test_live_connections_use_raw_core_counters_exclude_closed_rows_and_bound_the_snapshot(self):
+        def uint(key, value):
+            return self.agent.pb_varint(key << 3) + self.agent.pb_varint(value)
+
+        def text(key, value):
+            data = value.encode() if isinstance(value, str) else value
+            return self.agent.pb_varint((key << 3) | 2) + self.agent.pb_varint(len(data)) + data
+
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+        def connection(ident, name, source, target, domain="", closed=0):
+            data = (text(1, ident) + text(2, "anytls-in") + text(3, "anytls") + text(5, "tcp")
+                    + text(6, source) + text(7, target) + text(8, domain) + text(10, name)
+                    + uint(12, 1796440000000) + uint(13, closed) + uint(16, 70) + uint(17, 90))
+            return text(1, text(3, data))
+
+        encoded = (connection(cid, "alice", "[::ffff:192.0.2.3]:1000", "192.0.2.44:443", "Example.Test.")
+                   + connection(other, "alice", "[2001:db8::4]:2000", "[2001:db8::99]:80")
+                   + connection("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "closed", "192.0.2.6:3000", "closed.test:80", closed=1)
+                   + uint(2, 1))
+        users, rows, truncated = self.agent._decode_live_connections(encoded)
+        self.assertEqual(users, {"alice": ["192.0.2.3", "2001:db8::4"]})
+        self.assertEqual(truncated, [])
+        self.assertEqual(rows[cid]["site"], "example.test")
+        self.assertEqual(rows[other]["site"], "2001:db8::99")
+        self.assertEqual(rows[other]["port"], 80)
+        with patch.object(self.agent, "MAX_USER_CONNECTIONS", 1):
+            names, limited, truncated = self.agent._decode_live_connections(encoded)
+        self.assertEqual(names, users)  # 明细截断不影响在线及来源识别
+        self.assertEqual(list(limited), [cid])
+        self.assertEqual(truncated, ["alice"])
+        with patch.object(self.agent.time, "monotonic", return_value=100):
+            self.assertEqual(self.agent.connection_rates(rows), {})
+        rows[cid]["counters"] = (110, 150)
+        rows[other]["counters"] = (1, 2)  # 计数器回退不能算速度
+        with patch.object(self.agent.time, "monotonic", return_value=105):
+            self.assertEqual(self.agent.connection_rates(rows), {cid: [8, 12]})
+        with patch.object(self.agent.time, "monotonic", return_value=200):
+            self.assertEqual(self.agent.connection_rates(rows), {})
+
+    def test_close_uses_the_current_local_snapshot_exact_id_and_user_and_returns_only_results(self):
+        self.agent.apply_agent_settings({"live_connections": True})
+        self.enter_patch("presence_service", return_value={"listen_port": 18900, "secret": "fixture"})
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        rows = {cid: {"user": "alice"}}
+        actions = [
+            {"request": "a" * 32, "connection": cid, "user": "other"},
+            {"request": "b" * 32, "connection": "--all", "user": "alice"},
+            {"request": "c" * 32, "connection": cid, "user": "alice"},
+            {"request": "d" * 32, "connection": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "user": "alice"},
+        ]
+        with patch.object(subprocess, "run") as run:
+            self.agent.close_live_connections(actions, rows, [])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][1:], [
+                "api", "connection", "close", cid, "--url", "http://127.0.0.1:18900",
+            ])
+            self.assertEqual(run.call_args.kwargs["env"]["BOX_API_SECRET"], "fixture")
+            self.get.assert_called_once_with("POST", "/agent/connection-results", {
+                "results": [["a" * 32, "failed"], ["c" * 32, "closed"], ["d" * 32, "gone"]],
+            }, timeout=5)
+            run.reset_mock()
+            self.get.reset_mock()
+            with patch.object(self.agent, "IS_HTTPS", False):
+                self.agent.close_live_connections(actions, rows, [])
+            run.assert_not_called()
+            self.get.assert_not_called()
+
+    def test_live_connections_advance_during_pending_billing_and_never_upload_over_http(self):
+        self.running.return_value = True
+        self.sample.side_effect = None
+        self.sample.return_value = ({"alice": [100, 200]}, "core")
+        self.enter_patch("cached_public_ips", return_value={"ipv4": "", "ipv6": ""})
+        self.enter_patch("query_user_connections", return_value={"alice": []})
+        self.agent.apply_agent_settings({"live_connections": True})
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        row = {"id": cid, "user": "alice", "client_ip": "192.0.2.3", "site": "active.test",
+               "port": 443, "network": "tcp", "created_at": 1796440000000, "counters": (100, 200)}
+        snapshot = self.enter_patch("query_live_connections", return_value=({"alice": ["192.0.2.3"]}, {cid: row}, []))
+        self.get.return_value = {"accounted": True}
+        with patch.object(self.agent.time, "monotonic", return_value=100):
+            self.agent.report({})
+        self.assertIsNone(self.get.call_args.args[2]["live_connections"]["rows"][0]["rate"])
+        self.agent.save_pending({"id": "a" * 32, "stats": {"alice": [999, 999]},
+                                 "target": {"alice": [100, 200]}, "epoch": "core"})
+        row["counters"] = (125, 260)
+        with patch.object(self.agent.time, "monotonic", return_value=105):
+            self.agent.report({})
+        details = self.get.call_args.args[2]["live_connections"]["rows"][0]
+        self.assertNotIn("counters", details)
+        self.assertEqual(details["rate"], [5, 12])
+        self.assertEqual(self.get.call_args.args[2]["stats"], {"alice": [999, 999]})
+        snapshot.reset_mock()
+        with patch.object(self.agent, "IS_HTTPS", False):
+            self.agent.report({})
+        snapshot.assert_not_called()
+        self.assertNotIn("live_connections", self.get.call_args.args[2])
+        self.assertNotIn("client_ips", self.get.call_args.args[2])
+
     def test_access_event_stream_decodes_only_destinations_and_buffers_in_memory(self):
         def var(n):
             return self.agent.pb_varint(n)

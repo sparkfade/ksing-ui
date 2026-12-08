@@ -35,6 +35,7 @@ class SettingsHTTPTests(unittest.TestCase):
         patch.object(server, "_KEY_CACHE", {"at": 0.0, "key": None}).start()
         patch.object(server, "LOGIN_FAILS", {}).start()
         patch.object(server, "_LIVE_USERS", {}).start()
+        patch.object(server, "_CONNECTION_JOBS", {}).start()
         paths = sbtool.paths(self.base)
         sbtool.save_json(paths["settings"], {
             "admin_pass_hash": sbtool.hash_password("a-strong-test-password"),
@@ -210,6 +211,118 @@ class SettingsHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/users", token=self.admin,
                                       body={"name": "alice"})[0], 200)
         self.assertEqual(connections(), [])
+
+    def live_connection_row(self, letter="a", **fields):
+        return {"id": f"{letter * 8}-{letter * 4}-4{letter * 3}-8{letter * 3}-{letter * 12}",
+                "user": "alice", "site": "active.example", "client_ip": "192.0.2.3",
+                "network": "tcp", "port": 443, "created_at": int(server.time.time() * 1000), "rate": [2.5, 7],
+                **fields}
+
+    def live_connection_report(self, token, rows, **fields):
+        code, _, data = self.request("POST", "/agent/report", token=token, body={
+            "stats": {}, "online_users": ["alice"], "agent_update_https": True, "sb_running": True,
+            "live_connections": {"rows": rows, "truncated": []}, **fields,
+        })
+        self.assertEqual(code, 200)
+        return json.loads(data)
+
+    def test_live_connections_are_admin_only_transient_and_group_distinct_ip_rates_per_node(self):
+        path = "/api/users/alice/connections"
+        second, sid = "b" * 64, "abcd5678"
+        nodes = sbtool.load_servers(self.base)
+        nodes[sid] = {**nodes[self.SID], "name": "南区", "token_hash": sbtool.hash_server_token(second)}
+        sbtool.save_servers(self.base, nodes)
+        primary = [
+            self.live_connection_row(),
+            self.live_connection_row("b", client_ip="::ffff:192.0.2.3", site="another.example", rate=[3, 5]),
+            self.live_connection_row("c", client_ip="2001:0db8::1", site="2001:db8::2", network="udp", rate=[0, 0]),
+            self.live_connection_row("d", client_ip="2001:db8::1", site="https://bad.example/path", rate=None),
+            self.live_connection_row("e", user="notAssigned", site="private.example"),
+        ]
+        self.live_connection_report(self.NODE_TOKEN, primary, stats={"alice": [1, 1]})
+        self.live_connection_report(second, [primary[0]], agent_update_https=False)
+        for token, expected in ((None, 401), (self.user, 403), (second, 401)):
+            self.assertEqual(self.request("GET", path, token=token)[0], expected)
+            self.assertEqual(self.request("POST", path + "/close", token=token, body={})[0], expected)
+        code, headers, response = self.request("GET", path, token=self.admin)
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        result = {node["sid"]: node for node in json.loads(response)["nodes"]}
+        detail = result[self.SID]
+        self.assertEqual(detail["sources"], [
+            {"ip": "192.0.2.3", "count": 2, "partial": False, "rate": {"up": 5.5, "down": 12}},
+            {"ip": "2001:db8::1", "count": 2, "partial": True, "rate": {"up": 0, "down": 0}},
+        ])
+        self.assertEqual(len(detail["connections"]), 4)
+        self.assertIsNone(result[sid]["connections"])
+        self.assertNotIn("bad.example", response)
+        self.assertNotIn("private.example", response)
+        for url in ("/api/users", "/api/users/status", "/api/users/alice/usage"):
+            self.assertNotIn("active.example", self.request("GET", url, token=self.admin)[2])
+        for key in ("traffic", "users", "servers", "settings"):
+            self.assertNotIn("active.example", Path(sbtool.paths(self.base)[key]).read_text())
+        self.assertFalse(Path(self.base, "access-logs.sqlite3").exists())
+        with patch.object(server.time, "time", return_value=server.time.time() + 31):
+            self.assertEqual(json.loads(self.request("GET", path, token=self.admin)[2])["nodes"], [])
+
+    def test_close_jobs_reach_only_the_right_node_require_confirmation_and_expire(self):
+        path = "/api/users/alice/connections"
+        other, other_sid = "b" * 64, "abcd5678"
+        nodes = sbtool.load_servers(self.base)
+        nodes[other_sid] = {**nodes[self.SID], "token_hash": sbtool.hash_server_token(other)}
+        sbtool.save_servers(self.base, nodes)
+        row, remaining = self.live_connection_row(), self.live_connection_row("b")
+        self.live_connection_report(self.NODE_TOKEN, [row, remaining])
+
+        def close(sid, ident):
+            return self.request("POST", path + "/close", token=self.admin, body={"sid": sid, "connection": ident})
+
+        self.assertEqual(close(self.SID, "--all")[0], 400)
+        self.assertEqual(close(other_sid, row["id"])[0], 409)
+        status, _, data = close(self.SID, row["id"])
+        self.assertEqual(status, 202)
+        job = json.loads(data)
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(json.loads(close(self.SID, row["id"])[2])["request"], job["request"])
+        self.assertNotIn("connection_actions", self.live_connection_report(other, [remaining]))
+        self.assertNotIn("connection_actions", self.live_connection_report(self.NODE_TOKEN, [row, remaining],
+                                                                           agent_update_https=False))
+        out = self.live_connection_report(self.NODE_TOKEN, [row, remaining])
+        self.assertEqual(out["connection_actions"],
+                         [{"request": job["request"], "connection": row["id"], "user": "alice"}])
+        self.assertNotIn("connection_actions", self.live_connection_report(self.NODE_TOKEN, [row, remaining]))
+        for tok, expected in ((other, 200), (self.NODE_TOKEN, 200)):
+            self.assertEqual(self.request("POST", "/agent/connection-results", token=tok,
+                                          body={"results": [[job["request"], "closed"]]})[0], expected)
+            result = json.loads(self.request("GET", path, token=self.admin)[2])
+            self.assertEqual(result["actions"][0]["status"], "sent" if tok == other else "closed")
+        live = next(node for node in result["nodes"] if node["sid"] == self.SID)
+        self.assertEqual([c["id"] for c in live["connections"]], [remaining["id"]])
+        self.assertEqual(close(self.SID, row["id"])[0], 409)
+
+        status, _, _ = close(self.SID, remaining["id"])
+        self.assertEqual(status, 202)
+        self.live_connection_report(self.NODE_TOKEN, [remaining])
+        with patch.object(server.time, "time", return_value=server.time.time() + 31):
+            result = json.loads(self.request("GET", path, token=self.admin)[2])
+            self.assertEqual(result["actions"][0]["status"], "unknown")
+        self.assertEqual(self.request("PUT", "/api/users/alice/servers", token=self.admin,
+                                      body={"servers": []})[0], 200)
+        self.assertNotIn("connection_actions", self.live_connection_report(self.NODE_TOKEN, [remaining]))
+        self.assertEqual(json.loads(self.request("GET", path, token=self.admin)[2]), {"nodes": [], "actions": []})
+
+    def test_same_name_new_account_does_not_expose_or_manipulate_old_connection(self):
+        path = "/api/users/alice/connections"
+        old = self.live_connection_row(created_at=int(server.time.time() * 1000) - 1000)
+        self.live_connection_report(self.NODE_TOKEN, [old])
+        self.assertEqual(self.request("POST", path + "/close", token=self.admin,
+                                      body={"sid": self.SID, "connection": old["id"]})[0], 202)
+        self.assertEqual(self.request("DELETE", "/api/users/alice", token=self.admin)[0], 200)
+        self.assertEqual(self.request("POST", "/api/users", token=self.admin, body={"name": "alice"})[0], 200)
+        self.assertNotIn("connection_actions", self.live_connection_report(self.NODE_TOKEN, [old]))
+        self.assertNotIn("active.example", self.request("GET", path, token=self.admin)[2])
+        self.assertEqual(self.request("POST", path + "/close", token=self.admin,
+                                      body={"sid": self.SID, "connection": old["id"]})[0], 409)
 
     def test_telegram_settings_and_delivery_test_are_admin_only_and_write_only(self):
         path = "/api/telegram"

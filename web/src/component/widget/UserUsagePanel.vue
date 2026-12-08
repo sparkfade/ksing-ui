@@ -10,7 +10,12 @@
     </div>
 
     <section v-if="!error" aria-label="当前连接">
-      <h4>当前连接 <Badge color="dim">{{ data.connected.length }} 个节点</Badge></h4>
+      <div class="row wrap">
+        <h4 class="detail-heading">当前连接 <Badge color="dim">{{ data.connected.length }} 个节点</Badge></h4>
+        <Button small :aria-expanded="showConnections" @click="showConnections = !showConnections">
+          {{ showConnections ? '收起当前连接' : '查看当前连接' }}
+        </Button>
+      </div>
       <p v-if="data.connected.length" class="muted">速率为采样间隔内的实际平均速度；客户端 IP 为节点看到的连接来源。</p>
       <article v-for="n in data.connected" :key="n.sid" class="connected">
         <div class="row wrap">
@@ -28,6 +33,7 @@
         </div>
       </article>
       <p v-if="!data.connected.length" class="muted">暂无节点上报该用户的活动连接。</p>
+      <UserConnectionsPanel v-if="showConnections" :name="props.name" />
     </section>
 
     <section class="usage-overview">
@@ -92,6 +98,7 @@ import Button from '@/component/ui/Button.vue'
 import Spinner from '@/component/ui/Spinner.vue'
 import TrafficBreakdown from '@/component/widget/TrafficBreakdown.vue'
 import UserAccessPanel from '@/component/widget/UserAccessPanel.vue'
+import UserConnectionsPanel from '@/component/widget/UserConnectionsPanel.vue'
 import { fmtBytes, fmtRate, fmtTime } from '@/util/format'
 import { ApiError, get } from '@/util/request'
 import { statusLabels } from '@/util/userStatus'
@@ -102,6 +109,7 @@ const data = ref<UserUsage>()
 const error = ref('')
 const busy = ref(false)
 const showAccess = ref(false)
+const showConnections = ref(false)
 const selection = ref<'period' | 'lifetime'>()
 const scope = computed(() => selection.value ?? (data.value?.actual === null ? 'lifetime' : 'period'))
 const used = computed(() => (data.value?.traffic.up ?? 0) + (data.value?.traffic.down ?? 0))

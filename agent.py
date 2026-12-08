@@ -42,10 +42,14 @@ for _f in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-VERSION = "1.10.2"
+VERSION = "1.11.0"
 MAX_AGENT_BYTES = 1024 * 1024
 MAX_CLIENT_IPS = 16  # 每用户最多保留的不同来源
 MAX_REPORT_CLIENT_IPS = 16000
+MAX_LIVE_CONNECTIONS = 2048
+MAX_USER_CONNECTIONS = 256
+MAX_CLOSE_BATCH = 4
+CONNECTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.json")
 if not os.path.exists(CFG_PATH):
@@ -74,6 +78,8 @@ HEALTH = {"ok_at": time.time()}  # 看门狗: 面板通信连续失败则退出�
 LAST_ERROR = [""]  # 最近一次错误, 随上报带给面板 (列表包一层便于跨线程改写)
 REPORT_LOCK = threading.RLock()  # report 与重启前结算串行化, 防 pending 文件竞态
 _LIVE_TRAFFIC_SAMPLE = None  # 实时速率基线独立于可能重试的账本批次，只保留在内存
+_LIVE_CONNECTION_SAMPLE = None
+_LIVE_CONNECTIONS_ENABLED = False
 _ACCESS_CV = threading.Condition()
 _ACCESS_POLICY = 0
 _ACCESS_QUEUE = OrderedDict()
@@ -805,10 +811,11 @@ def self_update(resp):
 
 
 def apply_agent_settings(resp):
-    global _report_interval
+    global _report_interval, _LIVE_CONNECTIONS_ENABLED
     interval = resp.get("heartbeat_interval")
     if type(interval) is int and 5 <= interval <= 60:
         _report_interval = interval
+    _LIVE_CONNECTIONS_ENABLED = IS_HTTPS and resp.get("live_connections") is True
     policy = resp.get("access_log_since")
     set_access_policy(policy if IS_HTTPS and type(policy) is int and policy > 0 else 0)
 
@@ -1048,17 +1055,20 @@ def presence_service():
     return svc
 
 
+def _connection_cli(svc, *args, **options):
+    return subprocess.run(
+        [BIN, "api", "connection", *args, "--url", "http://127.0.0.1:%d" % svc["listen_port"]],
+        env={**os.environ, "BOX_API_SECRET": svc["secret"], "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"},
+        stderr=subprocess.DEVNULL, timeout=3, check=True, **options)
+
+
 def query_user_connections():
     """官方 CLI 在管道模式输出无表头的 TSV，只列出未关闭的连接。"""
     svc = presence_service()
     if svc is None:
         return None
     columns = "inbound,user,source" if IS_HTTPS else "inbound,user"
-    result = subprocess.run(
-        [BIN, "api", "connection", "list", "--columns", columns,
-         "--url", "http://127.0.0.1:%d" % svc["listen_port"]],
-        env={**os.environ, "BOX_API_SECRET": svc["secret"], "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"},
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3, check=True)
+    result = _connection_cli(svc, "list", "--columns", columns, stdout=subprocess.PIPE, text=True)
     users = {}
     ip_count = 0
     for line in result.stdout.splitlines():
@@ -1110,11 +1120,12 @@ def _access_site(value):
     return ""
 
 
-def _decode_access_events(data):
-    def text(obj, key):
-        v = obj.get(key)
-        return v.decode("ascii", "replace") if isinstance(v, bytes) else ""
+def _connection_text(fields, key):
+    value = fields.get(key)
+    return value.decode("ascii", "replace") if isinstance(value, bytes) else ""
 
+
+def _decode_access_events(data):
     for field, message in _access_fields(data):
         if field != 1 or not isinstance(message, bytes):
             continue
@@ -1122,28 +1133,25 @@ def _decode_access_events(data):
         if event.get(1, 0) not in (0, 2) or not isinstance(event.get(3), bytes):
             continue  # 流量更新不重复计数；关闭事件可补获同一个连接
         conn = dict(_access_fields(event[3]))
-        name, at = text(conn, 10), conn.get(12)
-        if text(conn, 2) != "anytls-in" or text(conn, 3) != "anytls" \
+        name, at = _connection_text(conn, 10), conn.get(12)
+        if _connection_text(conn, 2) != "anytls-in" or _connection_text(conn, 3) != "anytls" \
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or type(at) is not int:
             continue
-        conn_id = (text(conn, 1) or text(event, 2)).replace("-", "")
+        conn_id = (_connection_text(conn, 1) or _connection_text(event, 2)).replace("-", "")
         if not re.fullmatch(r"[0-9a-f]{32}", conn_id):
             continue
-        target = text(conn, 7)  # 内核的 host:port，不取来源地址或完整 URL
+        target = _connection_text(conn, 7)  # 内核的 host:port，不取来源地址或完整 URL
         host, _, _ = target.rpartition(":")
-        site = _access_site(text(conn, 8)) or _access_site(host.strip("[]"))
+        site = _access_site(_connection_text(conn, 8)) or _access_site(host.strip("[]"))
         if site:
             yield [conn_id, name, site, at]
 
 
-def _access_stream():
-    svc = presence_service()
-    if not svc:
-        return
+def _connection_messages(svc, timeout):
     path = "/daemon.StartedService/SubscribeConnections"
     request = b"\x08" + pb_varint(5_000_000_000)  # 新建/关闭立即送达；降低无用速率更新频率
     data = bytearray()
-    with closing(_grpc_data("127.0.0.1", svc["listen_port"], path, request, timeout=15,
+    with closing(_grpc_data("127.0.0.1", svc["listen_port"], path, request, timeout=timeout,
                             secret=svc["secret"])) as chunks:
         for payload in chunks:
             data.extend(payload)
@@ -1153,8 +1161,127 @@ def _access_stream():
                     raise H2Error("连接事件响应非法")
                 if len(data) < 5 + size:
                     break
-                yield from _decode_access_events(bytes(data[5:5 + size]))
+                yield bytes(data[5:5 + size])
                 del data[:5 + size]
+
+
+def _access_stream():
+    svc = presence_service()
+    if svc:
+        with closing(_connection_messages(svc, timeout=15)) as messages:
+            for message in messages:
+                yield from _decode_access_events(message)
+
+
+def _decode_live_connections(data):
+    users, rows, truncated = {}, {}, set()
+    counts = {}
+    reset = False
+    ip_count = 0
+    for field, message in _access_fields(data):
+        if field == 2:
+            reset = message == 1
+        if field != 1 or not isinstance(message, bytes):
+            continue
+        event = dict(_access_fields(message))
+        if event.get(1, 0) != 0 or not isinstance(event.get(3), bytes):
+            continue
+        conn = dict(_access_fields(event[3]))
+        name = _connection_text(conn, 10)
+        if conn.get(13) or _connection_text(conn, 2) != "anytls-in" or _connection_text(conn, 3) != "anytls" \
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
+            continue
+        if name not in users and len(users) >= 10000:
+            continue
+        ips = users.setdefault(name, set())
+        source = _source_ip(_connection_text(conn, 6)) or ""
+        if source and source not in ips and len(ips) < MAX_CLIENT_IPS and ip_count < MAX_REPORT_CLIENT_IPS:
+            ips.add(source)
+            ip_count += 1
+        if len(rows) >= MAX_LIVE_CONNECTIONS or counts.get(name, 0) >= MAX_USER_CONNECTIONS:
+            truncated.add(name)
+            continue
+        ident = _connection_text(conn, 1)
+        at = conn.get(12)
+        if not CONNECTION_ID.fullmatch(ident) or ident in rows or type(at) is not int or not 0 < at < 10**14:
+            continue
+        host, _, port = _connection_text(conn, 7).rpartition(":")
+        site = _access_site(_connection_text(conn, 8)) or _access_site(host.strip("[]"))
+        network = _connection_text(conn, 5)
+        rows[ident] = {
+            "id": ident, "user": name, "client_ip": source, "site": site, "created_at": at,
+            "port": int(port) if re.fullmatch(r"[0-9]{1,5}", port) and int(port) <= 65535 else 0,
+            "network": network if network in ("tcp", "udp") else "",
+            "counters": (conn.get(16, 0), conn.get(17, 0)),
+        }
+        counts[name] = counts.get(name, 0) + 1
+    if not reset:
+        raise H2Error("核心未返回完整连接快照")
+    return {name: sorted(ips) for name, ips in users.items()}, rows, sorted(truncated)
+
+
+def query_live_connections():
+    svc = presence_service()
+    if svc:
+        with closing(_connection_messages(svc, timeout=3)) as messages:
+            snapshot = next(messages, None)
+        if snapshot is not None:
+            return _decode_live_connections(snapshot)
+    return None
+
+
+def connection_rates(rows):
+    global _LIVE_CONNECTION_SAMPLE
+    now = time.monotonic()
+    previous = _LIVE_CONNECTION_SAMPLE
+    _LIVE_CONNECTION_SAMPLE = (now, {ident: row["counters"] for ident, row in rows.items()}) if rows is not None else None
+    if previous is None or rows is None:
+        return {}
+    then, old = previous
+    seconds = now - then
+    if not 1 <= seconds <= max(30, 2 * _report_interval + 10):
+        return {}
+    rates = {}
+    for ident, row in rows.items():
+        before = old.get(ident)
+        after = row["counters"]
+        if before is not None and all(type(b) is int and type(a) is int and 0 <= b <= a < (1 << 63)
+                                      for b, a in zip(before, after)):
+            rates[ident] = [round((a - b) / seconds, 1) for b, a in zip(before, after)]
+    return rates
+
+
+def close_live_connections(actions, rows, truncated):
+    if not IS_HTTPS or not _LIVE_CONNECTIONS_ENABLED or not isinstance(actions, list) or not actions:
+        return
+    results = []
+    for item in actions[:MAX_CLOSE_BATCH]:
+        if not isinstance(item, dict):
+            continue
+        request, ident, user = item.get("request"), item.get("connection"), item.get("user")
+        if not isinstance(request, str) or not re.fullmatch(r"[0-9a-f]{32}", request) \
+                or not isinstance(ident, str) or not CONNECTION_ID.fullmatch(ident) \
+                or not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
+            continue
+        row = rows.get(ident)
+        status = "gone"
+        if row and row["user"] == user:
+            try:
+                svc = presence_service()
+                if not svc:
+                    raise ValueError("缺少本机连接 API")
+                _connection_cli(svc, "close", ident, stdout=subprocess.DEVNULL)
+                status = "closed"
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                status = "failed"
+        elif row or user in truncated:
+            status = "failed"
+        results.append([request, status])
+    if results:
+        try:
+            api_json("POST", "/agent/connection-results", {"results": results}, timeout=5)
+        except (OSError, ValueError):
+            pass  # 无回执则由中控提示结果未知，不自动重复执行
 
 
 def set_access_policy(policy, expected=None):
@@ -1299,17 +1426,32 @@ def _report(state, require_snapshot=False):
         body["cert"] = ci
     if isinstance(info, dict) and info.get("self_cert"):
         body["self_cert"] = info["self_cert"]
-    connections = None
-    if running:
+    connections = live_rows = None
+    truncated = []
+    if running and IS_HTTPS and _LIVE_CONNECTIONS_ENABLED:
+        try:
+            snapshot = query_live_connections()
+            if snapshot is not None:
+                connections, live_rows, truncated = snapshot
+        except (OSError, ValueError, H2Error, KeyError, IndexError):
+            pass  # 老核心或连接 API 暂不可用时，仍保留原来的在线状态上报
+    speeds = connection_rates(live_rows)
+    if live_rows is not None:
+        body["live_connections"] = {
+            "rows": [{**{k: v for k, v in row.items() if k != "counters"}, "rate": speeds.get(ident)}
+                     for ident, row in live_rows.items()],
+            "truncated": truncated,
+        }
+    if running and connections is None:
         try:
             connections = query_user_connections()
-            if connections is not None:
-                body["online_users"] = sorted(connections)
-                if IS_HTTPS:
-                    body["client_ips"] = {name: ips for name, ips in connections.items() if ips}
         except (OSError, ValueError, subprocess.SubprocessError):
             # 采样失败不是“零连接”；继续发送心跳与流量，旧快照由面板限时淘汰。
             body["last_error"] = body["last_error"] or "无法读取节点用户连接状态"
+    if connections is not None:
+        body["online_users"] = sorted(connections)
+        if IS_HTTPS:
+            body["client_ips"] = {name: ips for name, ips in connections.items() if ips}
     rates = {}
     if live_sample is not None and running:
         rates = _sample_user_rates(live_sample, connections or {})
@@ -1330,6 +1472,7 @@ def _report(state, require_snapshot=False):
             current, epoch = {}, ""
         save_baseline(current, epoch, new_epoch)
         _sample_user_rates((time.monotonic(), epoch, current) if epoch else None, ())
+        connection_rates(None)
         if not clear_pending():
             raise RuntimeError("无法清理旧账期的待上报流量")
         LAST_ERROR[0] = ""
@@ -1357,6 +1500,8 @@ def _report(state, require_snapshot=False):
     if stats:
         total = sum(p[0] + p[1] for p in stats.values())
         log("已上报流量: %d 用户, 合计 %d 字节" % (len(stats), total))
+    if live_rows is not None:
+        close_live_connections(resp.get("connection_actions"), live_rows, truncated)
 
 
 def pull_loop(state):

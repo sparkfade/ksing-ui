@@ -1045,15 +1045,74 @@ def checked_proxy_password(users, name, value):
 
 
 _LIVE_USERS = {}  # {sid: (presence_at, {name: {rate, client_ips}})}，由 PROC_LOCK 保护，仅存内存
+_CONNECTION_JOBS = {}  # {sid: {request_id: job}}，短期保留在内存，由 PROC_LOCK 保护
 MAX_CLIENT_IPS = 16
 MAX_REPORT_CLIENT_IPS = 16000
+MAX_LIVE_CONNECTIONS = 2048
+MAX_USER_CONNECTIONS = 256
+MAX_CLOSE_BATCH = 4
+MAX_CONNECTION_JOBS = 32
+CONNECTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def presence_ttl(settings):
     return max(30, 2 * settings["node_heartbeat_interval"] + 10)
 
 
-def record_user_live(sid, at, names, rates, ips):
+def live_rate(pair):
+    if isinstance(pair, list) and len(pair) == 2 and all(
+            type(v) in (int, float) and 0 <= v <= MAX_TRAFFIC_BYTES for v in pair):
+        return {"up": pair[0], "down": pair[1]}
+    return None
+
+
+def live_source_ip(value):
+    if not isinstance(value, str) or len(value) > 45 or "%" in value:
+        return ""
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return ""
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def sanitize_live_connections(snapshot, names, users):
+    if not isinstance(snapshot, dict):
+        return None
+    entries, omitted = snapshot.get("rows"), snapshot.get("truncated")
+    if not isinstance(entries, list) or len(entries) > MAX_LIVE_CONNECTIONS \
+            or not isinstance(omitted, list) or len(omitted) > 10000:
+        return None
+    allowed = set(names) & users.keys()
+    truncated = {name for name in omitted if isinstance(name, str) and name in allowed}
+    connections, seen = {}, set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name, ident, at = entry.get("user"), entry.get("id"), entry.get("created_at")
+        if not isinstance(name, str) or name not in allowed or not isinstance(ident, str) \
+                or not CONNECTION_ID.fullmatch(ident) or ident in seen or type(at) is not int or not 0 < at < 10**14:
+            continue
+        account = users[name]
+        if at < (account.get("access_log_created_ms") or (account.get("created_at") or 0) * 1000):
+            continue
+        rows = connections.setdefault(name, [])
+        if len(rows) >= MAX_USER_CONNECTIONS:
+            truncated.add(name)
+            continue
+        destination = entry.get("site")
+        site = access_logs.site_name(destination) if isinstance(destination, str) else None
+        port, network = entry.get("port"), entry.get("network")
+        rows.append({
+            "id": ident, "created_at": at, "client_ip": live_source_ip(entry.get("client_ip")),
+            "site": site or "", "port": port if type(port) is int and 1 <= port <= 65535 else 0,
+            "network": network if network in ("tcp", "udp") else "", "rate": live_rate(entry.get("rate")),
+        })
+        seen.add(ident)
+    return connections, truncated
+
+
+def record_user_live(sid, at, names, rates, ips, details=None):
     """只保留本次已获授权的连接快照。无测速样本不是 0 B/s。"""
     rates = rates if isinstance(rates, dict) and len(rates) <= 10000 else {}
     ips = ips if isinstance(ips, dict) and len(ips) <= 10000 else {}
@@ -1061,28 +1120,24 @@ def record_user_live(sid, at, names, rates, ips):
     ip_count = 0
     for name in names:
         row = {}
-        p = rates.get(name)
-        if isinstance(p, list) and len(p) == 2 and all(
-                type(v) in (int, float) and 0 <= v <= MAX_TRAFFIC_BYTES for v in p):
-            row["rate"] = {"up": p[0], "down": p[1]}
+        rate = live_rate(rates.get(name))
+        if rate is not None:
+            row["rate"] = rate
         addresses = ips.get(name)
         if isinstance(addresses, list):
             valid = set()
             for address in addresses[:MAX_CLIENT_IPS]:
                 if ip_count >= MAX_REPORT_CLIENT_IPS:
                     break
-                if not isinstance(address, str) or len(address) > 45 or "%" in address:
-                    continue
-                try:
-                    ip = ipaddress.ip_address(address)
-                except ValueError:
-                    continue
-                ip = str(getattr(ip, "ipv4_mapped", None) or ip)
-                if ip not in valid:
+                ip = live_source_ip(address)
+                if ip and ip not in valid:
                     valid.add(ip)
                     ip_count += 1
             if valid:
                 row["client_ips"] = sorted(valid)
+        if details is not None:
+            connections, truncated = details
+            row.update(connections=connections.get(name, []), connections_truncated=name in truncated)
         if row:
             rows[name] = row
     if rows:
@@ -1096,7 +1151,10 @@ def clear_user_presence(sid, srv, name=None):
         srv.pop("online_users", None)
         srv.pop("presence_at", None)
         _LIVE_USERS.pop(sid, None)
+        _CONNECTION_JOBS.pop(sid, None)
         return
+    if sid in _CONNECTION_JOBS:
+        _CONNECTION_JOBS[sid] = {rid: job for rid, job in _CONNECTION_JOBS[sid].items() if job["user"] != name}
     if sid in _LIVE_USERS:
         _LIVE_USERS[sid][1].pop(name, None)
     if name in srv.get("online_users", ()):
@@ -1217,6 +1275,123 @@ def h_user_usage(ctx):
         "connected": online.get(name, []),
         "nodes": rows,
     }
+
+
+def _connection_jobs(sid, now):
+    jobs = _CONNECTION_JOBS.get(sid, {})
+    for request, job in list(jobs.items()):
+        if now >= job["deadline"] + 120:
+            del jobs[request]
+        elif now >= job["deadline"] and job["status"] in ("queued", "sent"):
+            job["status"] = "expired" if job["status"] == "queued" else "unknown"
+    if not jobs:
+        _CONNECTION_JOBS.pop(sid, None)
+    return jobs
+
+
+def _connection_job_view(sid, srv, job):
+    return {**{k: job[k] for k in ("request", "connection", "status", "at")},
+            "sid": sid, "node_name": srv["name"]}
+
+
+def _connection_source_rates(rows, truncated):
+    groups = {}
+    for row in rows:
+        group = groups.setdefault(row["client_ip"], {"count": 0, "samples": 0, "up": 0, "down": 0})
+        group["count"] += 1
+        rate = row["rate"]
+        if rate is not None:
+            group["samples"] += 1
+            group["up"] += rate["up"]
+            group["down"] += rate["down"]
+    return [{
+        "ip": ip, "count": g["count"], "partial": g["samples"] < g["count"] or truncated,
+        "rate": {"up": round(g["up"], 1), "down": round(g["down"], 1)} if g["samples"] else None,
+    } for ip, g in sorted(groups.items())]
+
+
+def _stored_live_row(sid, name, at):
+    live_at, rows = _LIVE_USERS.get(sid, (0, {}))
+    return rows.get(name, {}) if live_at == at else {}
+
+
+def h_user_connections(ctx):
+    name = ctx.match.group(1)
+    with PROC_LOCK:
+        if name not in sbtool.load_users(BASE):
+            raise ApiError("用户不存在", 404)
+        now = time.time()
+        servers = sbtool.load_servers(BASE)
+        connected = connected_nodes(servers, sbtool.get_settings(BASE), now, only_user=name)
+        nodes = []
+        for node in connected.get(name, []):
+            sid = node["sid"]
+            live = _stored_live_row(sid, name, node["at"]) if servers[sid].get("agent_update_https") is True else {}
+            rows = live.get("connections")
+            truncated = live.get("connections_truncated", False)
+            nodes.append({
+                "sid": node["sid"], "name": node["name"], "at": node["at"], "truncated": truncated,
+                "sources": _connection_source_rates(rows or [], truncated),
+                "connections": sorted(rows, key=lambda r: (-r["created_at"], r["id"])) if rows is not None else None,
+            })
+        jobs = [_connection_job_view(sid, servers[sid], j)
+                for sid in list(_CONNECTION_JOBS) if sid in servers
+                for j in _connection_jobs(sid, now).values() if j["user"] == name]
+        jobs.sort(key=lambda j: j["at"], reverse=True)
+    active = [j for j in jobs if j["status"] in ("queued", "sent")]
+    finished = [j for j in jobs if j["status"] not in ("queued", "sent")]
+    return 200, {"nodes": nodes, "actions": active + finished[:16]}
+
+
+def h_user_disconnect(ctx):
+    name = ctx.match.group(1)
+    sid, ident = ctx.body.get("sid"), ctx.body.get("connection")
+    if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{8}", sid) \
+            or not isinstance(ident, str) or not CONNECTION_ID.fullmatch(ident):
+        raise ApiError("节点或连接 ID 非法")
+    with PROC_LOCK:
+        check_session(ctx.user, "admin")
+        if name not in sbtool.load_users(BASE):
+            raise ApiError("用户不存在", 404)
+        srv = sbtool.load_servers(BASE).get(sid)
+        if srv is None:
+            raise ApiError("节点不存在", 404)
+        if srv.get("agent_update_https") is not True:
+            raise ApiError("断开连接需要 HTTPS Agent 上报的当前快照", 409)
+        now, settings = time.time(), sbtool.get_settings(BASE)
+        nodes = connected_nodes({sid: srv}, settings, now, only_user=name).get(name, [])
+        live = _stored_live_row(sid, name, nodes[0]["at"]) if nodes else {}
+        if not any(row["id"] == ident for row in live.get("connections", [])):
+            raise ApiError("连接已结束、快照已过期或不属于该用户，请刷新后重试", 409)
+        jobs = _connection_jobs(sid, now)
+        for job in jobs.values():
+            if job["user"] == name and job["connection"] == ident and job["status"] in ("queued", "sent"):
+                return 202, _connection_job_view(sid, srv, job)
+        if len(jobs) >= MAX_CONNECTION_JOBS:
+            raise ApiError("此节点的断开请求过多，请稍候再试", 429)
+        request = secrets.token_hex(16)
+        job = {"request": request, "user": name, "connection": ident,
+               "status": "queued", "at": now, "deadline": now + presence_ttl(settings)}
+        _CONNECTION_JOBS.setdefault(sid, jobs)[request] = job
+        return 202, _connection_job_view(sid, srv, job)
+
+
+def _take_connection_actions(sid, srv, users, now):
+    actions = []
+    mode = srv["users_mode"]
+    assigned = users.keys() if mode == "all" else (set(srv["users"]) & users.keys() if mode == "selected" else ())
+    for job in _connection_jobs(sid, now).values():
+        if job["status"] != "queued":
+            continue
+        if job["user"] not in assigned:
+            job["status"] = "cancelled"
+            continue
+        job["status"] = "sent"
+        job["deadline"] = max(job["deadline"], now + 20)  # 批量断开和独立回执需要执行时间
+        actions.append({k: job[k] for k in ("request", "connection", "user")})
+        if len(actions) == MAX_CLOSE_BATCH:
+            break
+    return actions
 
 
 def access_log_cutoff(settings, now_ms):
@@ -2270,6 +2445,8 @@ def h_traffic_reset(ctx):
         for _, rows in _LIVE_USERS.values():
             for row in rows.values():
                 row.pop("rate", None)  # 清零流量不清除仍存在的连接
+                for connection in row.get("connections", []):
+                    connection["rate"] = None
         _BUNDLE_CACHE.clear()
         _KEY_CACHE.update(at=0, key=None)
     return 200, {"ok": True, **result}
@@ -2532,7 +2709,7 @@ def h_agent_config(ctx):
             raise ApiError("令牌无效", 401)
         touch_server(ctx.sid, last_seen=int(time.time()))
     settings = sbtool.get_settings(BASE)
-    agent_meta = {"heartbeat_interval": settings["node_heartbeat_interval"],
+    agent_meta = {"heartbeat_interval": settings["node_heartbeat_interval"], "live_connections": True,
                   "access_log_since": settings["access_log_since"] if settings["access_log_enabled"] else 0}
     if srv.get("agent_auto_update", True):
         version, digest, _ = agent_release()
@@ -2766,6 +2943,7 @@ def h_agent_report(ctx):
                           self_cert_fetched_serial="", self_cert_fetched_sans=[])
     out = {"ok": True, "accounted": False}
     ignored = []
+    users = {}
     with PROC_LOCK:
         # 请求体读取期间可能禁用或轮换令牌；使用提交时的授权和节点分配。
         sid, srv, _ = auth_agent(ctx.headers)
@@ -2811,8 +2989,15 @@ def h_agent_report(ctx):
             traceback.print_exc()  # report 流量记账失败不影响心跳
         if snapshot_srv is not None and "presence_at" in fields:
             rates = b.get("user_rates") if "traffic_epoch" not in out and b.get("traffic_sample_ok") is not False else None
+            details = None
+            if fields["agent_update_https"] is True and fields.get("sb_running") is True:
+                details = sanitize_live_connections(b.get("live_connections"), snapshot_srv["online_users"], users)
             record_user_live(sid, now, snapshot_srv["online_users"],
-                             rates, b.get("client_ips") if fields["agent_update_https"] else None)
+                             rates, b.get("client_ips") if fields["agent_update_https"] else None, details)
+            if details is not None and out["accounted"]:
+                actions = _take_connection_actions(sid, snapshot_srv, users, time.time())
+                if actions:
+                    out["connection_actions"] = actions
     if srv.get("dns_managed") and srv.get("cert_mode") == "acme":
         try:
             maybe_dns_sync(sid)
@@ -2822,6 +3007,32 @@ def h_agent_report(ctx):
     if ignored:
         out["ignored_users"] = sorted(ignored)[:200]
     return 200, out
+
+
+def h_agent_connection_results(ctx):
+    results = ctx.body.get("results")
+    if not isinstance(results, list) or len(results) > MAX_CLOSE_BATCH:
+        raise ApiError("断开连接结果非法")
+    with PROC_LOCK:
+        sid, srv, _ = auth_agent(ctx.headers)
+        if sid != ctx.sid or srv.get("agent_update_https") is not True:
+            raise ApiError("无权回报此节点的断开结果", 403)
+        jobs = _connection_jobs(sid, time.time())
+        for result in results:
+            if not isinstance(result, list) or len(result) != 2:
+                continue
+            request, status = result
+            if not isinstance(request, str) or status not in ("closed", "gone", "failed"):
+                continue
+            job = jobs.get(request)
+            if not job or job["status"] != "sent":
+                continue
+            job["status"] = status
+            if status in ("closed", "gone"):
+                live = _stored_live_row(sid, job["user"], srv.get("presence_at", 0))
+                if "connections" in live:
+                    live["connections"] = [r for r in live["connections"] if r["id"] != job["connection"]]
+    return 200, {"ok": True}
 
 
 def h_agent_access(ctx):
@@ -3117,6 +3328,8 @@ ROUTES = [
     ("GET", r"/api/users", h_users_list, "admin"),
     ("GET", r"/api/users/status", h_users_status, "admin"),
     ("GET", r"/api/users/([^/]+)/usage", h_user_usage, "admin"),
+    ("GET", r"/api/users/([^/]+)/connections", h_user_connections, "admin"),
+    ("POST", r"/api/users/([^/]+)/connections/close", h_user_disconnect, "admin"),
     ("POST", r"/api/users/([^/]+)/access", h_user_access, "admin"),  # 目标过滤条件不出现在反代访问日志 URL
     ("POST", r"/api/users", h_users_add, "admin"),
     ("PUT", r"/api/users/([^/]+)", h_users_update, "admin"),
@@ -3640,6 +3853,7 @@ AGENT_ROUTES = [  # Bearer 节点 token 认证
     ("GET", r"/agent/binary/(amd64|arm64)", h_agent_binary),
     ("GET", r"/agent/agent\.py", h_agent_agentpy),
     ("POST", r"/agent/report", h_agent_report),
+    ("POST", r"/agent/connection-results", h_agent_connection_results),
     ("POST", r"/agent/access", h_agent_access),
 ]
 
@@ -3655,6 +3869,8 @@ def _janitor():
                 for sid, (at, _) in list(_LIVE_USERS.items()):
                     if not 0 <= now - at < ttl:
                         del _LIVE_USERS[sid]
+                for sid in list(_CONNECTION_JOBS):
+                    _connection_jobs(sid, now)
                 sbtool.sync_user_states(BASE, users_lock=PROC_LOCK)
         except Exception:
             pass

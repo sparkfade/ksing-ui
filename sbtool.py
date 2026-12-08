@@ -52,7 +52,7 @@ except ImportError:  # Python 3.8 仍可使用内置固定偏移时区
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-VERSION = "1.8.4"
+VERSION = "1.9.0"
 NODE_HEARTBEAT_TTL = 120
 REPORT_TIMEZONE = timezone(timedelta(hours=8))
 REPORT_TOTAL_DAYS = 30
